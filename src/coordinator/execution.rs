@@ -1,7 +1,8 @@
 //! Scan execution lifecycle runner and state transitions for [`crate::coordinator::SecurityCoordinator`].
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
+    io,
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
 };
@@ -23,10 +24,73 @@ use crate::{
     },
 };
 
+/// Maximum number of recorded terminal persistence errors retained in memory for post-exit
+/// `status()` / `wait()` propagation (`CS-37`).
+pub(crate) const MAX_RECORDED_TERMINAL_ERRORS: usize = 256;
+
+/// Bounded FIFO store of terminal persistence errors emitted by background or foreground scan
+/// operations so post-exit `status()` / `status_readonly()` / `wait()` calls propagate the exact
+/// failure rather than falling back to unmetered disk recovery.
+#[derive(Debug, Default)]
+pub(crate) struct TerminalErrorStore {
+    order: VecDeque<String>,
+    errors: BTreeMap<String, SecurityError>,
+}
+
+impl TerminalErrorStore {
+    pub(crate) fn record(&mut self, operation_id: &str, err: &SecurityError) {
+        let cloned = clone_security_error(err);
+        if self.errors.contains_key(operation_id) {
+            self.errors.insert(operation_id.to_owned(), cloned);
+            return;
+        }
+        while self.errors.len() >= MAX_RECORDED_TERMINAL_ERRORS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.errors.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(operation_id.to_owned());
+        self.errors.insert(operation_id.to_owned(), cloned);
+    }
+
+    pub(crate) fn get(&self, operation_id: &str) -> Option<SecurityError> {
+        self.errors.get(operation_id).map(clone_security_error)
+    }
+}
+
+fn clone_security_error(err: &SecurityError) -> SecurityError {
+    match err {
+        SecurityError::CapabilityDenied(msg) => SecurityError::CapabilityDenied(msg.clone()),
+        SecurityError::InvalidArgument(msg) => SecurityError::InvalidArgument(msg.clone()),
+        SecurityError::NotFound(msg) => SecurityError::NotFound(msg.clone()),
+        SecurityError::StalePlan { expected, actual } => SecurityError::StalePlan {
+            expected: expected.clone(),
+            actual: actual.clone(),
+        },
+        SecurityError::PathViolation(msg) => SecurityError::PathViolation(msg.clone()),
+        SecurityError::LimitExceeded(msg) => SecurityError::LimitExceeded(msg.clone()),
+        SecurityError::TransportSecurity(msg) => SecurityError::TransportSecurity(msg.clone()),
+        SecurityError::CloudApi { status, message } => SecurityError::CloudApi {
+            status: *status,
+            message: message.clone(),
+        },
+        SecurityError::Sarif(msg) => SecurityError::Sarif(msg.clone()),
+        SecurityError::Redaction(msg) => SecurityError::Redaction(msg.clone()),
+        SecurityError::Store(msg) => SecurityError::Store(msg.clone()),
+        SecurityError::Cancelled(msg) => SecurityError::Cancelled(msg.clone()),
+        SecurityError::TimedOut(msg) => SecurityError::TimedOut(msg.clone()),
+        SecurityError::Io(io_err) => {
+            SecurityError::Io(io::Error::new(io_err.kind(), io_err.to_string()))
+        }
+    }
+}
+
 pub(crate) struct ActiveOperation {
     pub(crate) snapshot: SecurityOperationSnapshot,
     pub(crate) cancel_tx: watch::Sender<bool>,
-    pub(crate) handle: Option<JoinHandle<SecurityOperationSnapshot>>,
+    pub(crate) handle: Option<JoinHandle<Result<SecurityOperationSnapshot, SecurityError>>>,
 }
 
 pub(crate) struct ScanExecutionContext {
@@ -37,6 +101,7 @@ pub(crate) struct ScanExecutionContext {
     pub(crate) scrubber: SecretScrubber,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) active_ops: Arc<Mutex<BTreeMap<String, ActiveOperation>>>,
+    pub(crate) terminal_errors: Arc<Mutex<TerminalErrorStore>>,
     pub(crate) write_meter: Option<Arc<WriteByteMeter>>,
 }
 
@@ -68,6 +133,29 @@ fn spawn_cancel_bridge(
 
 pub(crate) async fn execute_scan_operation(
     exec_ctx: ScanExecutionContext,
+    snapshot: SecurityOperationSnapshot,
+    cancel_tx: watch::Sender<bool>,
+    op_cancel: &mut CancelSignal,
+    external_cancel: CancelSignal,
+) -> Result<SecurityOperationSnapshot, SecurityError> {
+    let op_id = snapshot.operation_id.clone();
+    let active_ops = Arc::clone(&exec_ctx.active_ops);
+    let terminal_errors = Arc::clone(&exec_ctx.terminal_errors);
+    let outcome =
+        execute_scan_operation_inner(exec_ctx, snapshot, cancel_tx, op_cancel, external_cancel)
+            .await;
+    // Record any terminal persistence error BEFORE pruning `active_ops` so post-exit `status()`,
+    // `status_readonly()`, and `wait()` calls can never miss the error or fall back to unmetered
+    // stale-operation recovery.
+    if let Err(ref err) = outcome {
+        record_terminal_error(&terminal_errors, &op_id, err);
+    }
+    prune_active_op(&op_id, &active_ops);
+    outcome
+}
+
+async fn execute_scan_operation_inner(
+    exec_ctx: ScanExecutionContext,
     mut snapshot: SecurityOperationSnapshot,
     cancel_tx: watch::Sender<bool>,
     op_cancel: &mut CancelSignal,
@@ -96,7 +184,6 @@ pub(crate) async fn execute_scan_operation(
             .commit_scan_and_operation_metered(&running_bundle, &snapshot, meter)
     {
         if matches!(err, SecurityError::CapabilityDenied(_)) {
-            prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
             return Err(err);
         }
         update_snapshot_state(
@@ -107,12 +194,12 @@ pub(crate) async fn execute_scan_operation(
             &exec_ctx.active_ops,
             exec_ctx.clock.as_ref(),
             meter,
-        );
+        )?;
         return Ok(snapshot);
     }
 
     if op_cancel.is_cancelled() {
-        return Ok(finalize_cancelled(&exec_ctx, &mut snapshot, &started_at));
+        return finalize_cancelled(&exec_ctx, &mut snapshot, &started_at);
     }
 
     let runner_cancel = op_cancel.clone();
@@ -212,28 +299,37 @@ pub(crate) async fn execute_scan_operation(
                 Ok(())
             });
             match persisted {
-                Ok(()) => {
-                    prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
-                }
+                Ok(()) => {}
                 Err(err) => {
                     if matches!(err, SecurityError::CapabilityDenied(_)) {
-                        prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
                         return Err(err);
                     }
-                    update_snapshot_state(
-                        &mut snapshot,
-                        SecurityOperationState::Failed,
-                        Some(err.to_string()),
-                        &exec_ctx.store,
-                        &exec_ctx.active_ops,
-                        exec_ctx.clock.as_ref(),
-                        meter,
+                    let msg = exec_ctx
+                        .scrubber
+                        .scrub_text(&err.to_string())
+                        .unwrap_or_else(|_| "security scan persistence failed".to_owned());
+                    let mut failed_bundle = build_initial_bundle(
+                        &exec_ctx.plan,
+                        &snapshot,
+                        &started_at,
+                        SecurityScanStatus::Failed,
+                        Some(msg.clone()),
                     );
+                    failed_bundle.scan.completed_at = Some(completed_at.clone());
+                    snapshot.finding_count = 0;
+                    snapshot.state = SecurityOperationState::Failed;
+                    snapshot.updated_at = completed_at;
+                    snapshot.error = Some(msg);
+                    exec_ctx.store.commit_scan_and_operation_metered(
+                        &failed_bundle,
+                        &snapshot,
+                        meter,
+                    )?;
                 }
             }
         }
         Err(SecurityError::Cancelled(_)) => {
-            return Ok(finalize_cancelled(&exec_ctx, &mut snapshot, &started_at));
+            return finalize_cancelled(&exec_ctx, &mut snapshot, &started_at);
         }
         Err(err) => {
             let msg = exec_ctx
@@ -251,12 +347,9 @@ pub(crate) async fn execute_scan_operation(
             snapshot.state = SecurityOperationState::Failed;
             snapshot.updated_at = completed_at;
             snapshot.error = Some(msg);
-            drop(exec_ctx.store.commit_scan_and_operation_metered(
-                &failed_bundle,
-                &snapshot,
-                meter,
-            ));
-            prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
+            exec_ctx
+                .store
+                .commit_scan_and_operation_metered(&failed_bundle, &snapshot, meter)?;
         }
     }
 
@@ -333,7 +426,7 @@ fn finalize_cancelled(
     exec_ctx: &ScanExecutionContext,
     snapshot: &mut SecurityOperationSnapshot,
     started_at: &str,
-) -> SecurityOperationSnapshot {
+) -> Result<SecurityOperationSnapshot, SecurityError> {
     let completed_at = format_utc_iso8601(exec_ctx.clock.now_unix_ms());
     let mut cancelled_bundle = build_initial_bundle(
         &exec_ctx.plan,
@@ -346,13 +439,12 @@ fn finalize_cancelled(
     snapshot.state = SecurityOperationState::Cancelled;
     snapshot.updated_at = completed_at;
     snapshot.error = Some("security scan cancelled".to_owned());
-    drop(exec_ctx.store.commit_scan_and_operation_metered(
+    exec_ctx.store.commit_scan_and_operation_metered(
         &cancelled_bundle,
         snapshot,
         exec_ctx.write_meter.as_deref(),
-    ));
-    prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
-    snapshot.clone()
+    )?;
+    Ok(snapshot.clone())
 }
 
 fn update_snapshot_state(
@@ -363,16 +455,26 @@ fn update_snapshot_state(
     active_ops: &Mutex<BTreeMap<String, ActiveOperation>>,
     clock: &dyn Clock,
     meter: Option<&WriteByteMeter>,
-) {
+) -> Result<(), SecurityError> {
     snapshot.state = state;
     snapshot.updated_at = format_utc_iso8601(clock.now_unix_ms());
     snapshot.error = error;
-    drop(store.upsert_operation_metered(snapshot, meter));
-    if state.is_terminal() {
-        prune_active_op(&snapshot.operation_id, active_ops);
-    } else {
+    store.upsert_operation_metered(snapshot, meter)?;
+    if !state.is_terminal() {
         sync_active_op_memory(snapshot, active_ops);
     }
+    Ok(())
+}
+
+fn record_terminal_error(
+    terminal_errors: &Mutex<TerminalErrorStore>,
+    operation_id: &str,
+    err: &SecurityError,
+) {
+    let mut store = terminal_errors
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    store.record(operation_id, err);
 }
 
 fn sync_active_op_memory(
@@ -397,5 +499,34 @@ const fn coverage_mode_for_target(kind: SecurityTargetKind) -> &'static str {
         SecurityTargetKind::ScopedPath => "scoped_path",
         SecurityTargetKind::Imported => "imported",
         SecurityTargetKind::Repository => "repository",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_error_store_preserves_variants_and_evicts_fifo_at_bound() {
+        let mut store = TerminalErrorStore::default();
+        for idx in 0..=MAX_RECORDED_TERMINAL_ERRORS {
+            let op_id = format!("secop_fifo_{idx:04}");
+            store.record(
+                &op_id,
+                &SecurityError::CapabilityDenied(format!("budget exceeded {idx}")),
+            );
+        }
+        assert!(
+            store.get("secop_fifo_0000").is_none(),
+            "oldest entry must be evicted once MAX_RECORDED_TERMINAL_ERRORS is exceeded"
+        );
+        let newest = store
+            .get(&format!("secop_fifo_{MAX_RECORDED_TERMINAL_ERRORS:04}"))
+            .expect("newest entry must remain recorded");
+        assert!(matches!(newest, SecurityError::CapabilityDenied(_)));
+        assert!(
+            store.get("secop_fifo_0001").is_some(),
+            "second entry must remain retained after single eviction"
+        );
     }
 }

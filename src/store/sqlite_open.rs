@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 #[cfg(all(test, unix))]
 use super::sqlite_paths::OpenRaceStage;
 #[cfg(unix)]
-use super::sqlite_paths::{FileIdentity, file_identity, require_regular_or_dir_identity};
+use super::sqlite_paths::{FileIdentity, file_identity};
 use super::{
     schema,
     sqlite_paths::{
@@ -88,8 +88,6 @@ pub(crate) struct ConfinedStorage {
     create_parents_on_write: bool,
     workspace_anchor: Option<WorkspaceAnchor>,
     process_lock: Arc<Mutex<()>>,
-    #[cfg(unix)]
-    pinned_dir_id: Option<FileIdentity>,
 }
 
 /// Held while an exclusive handle-pinned lockfile is active on disk.
@@ -131,8 +129,6 @@ impl ConfinedStorage {
             create_parents_on_write: prepared.create_parents_on_write,
             workspace_anchor: prepared.workspace_anchor,
             process_lock,
-            #[cfg(unix)]
-            pinned_dir_id: prepared.pinned_dir_id,
         }
     }
 
@@ -146,21 +142,6 @@ impl ConfinedStorage {
     pub(crate) fn verify_confinement(&self) -> Result<(), SecurityError> {
         if let Some(anchor) = &self.workspace_anchor {
             verify_workspace_ancestors(anchor)?;
-        }
-        #[cfg(unix)]
-        if let (Some(expected_dir_id), Some(anchor)) = (self.pinned_dir_id, &self.workspace_anchor)
-        {
-            let current_dir = require_regular_or_dir_identity(
-                &anchor.canon_oms,
-                true,
-                "SQLite `.oms` directory",
-            )?;
-            if current_dir != expected_dir_id {
-                return Err(SecurityError::PathViolation(format!(
-                    "SQLite `.oms` directory `{}` was replaced concurrently",
-                    anchor.canon_oms.display()
-                )));
-            }
         }
         verify_db_and_sidecars(
             &self.storage_root,
@@ -521,7 +502,7 @@ pub(crate) fn open_confined_store_readonly(
     }))
 }
 
-fn open_confined_store_inner(
+pub(super) fn open_confined_store_inner(
     db_path: &Path,
     workspace_root: Option<&Path>,
     meter: Option<&WriteByteMeter>,

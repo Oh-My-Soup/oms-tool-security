@@ -2864,3 +2864,782 @@ async fn readonly_tool_actions_never_write_chmod_or_migrate_missing_empty_or_unm
         );
     }
 }
+
+#[derive(Debug)]
+struct FailingScanRunner;
+
+#[async_trait]
+impl SecurityScanRunner for FailingScanRunner {
+    async fn run_scan(
+        &self,
+        _workspace_root: &Path,
+        _plan: &SecurityScanPlan,
+        _scan_id: &str,
+        _created_at: &str,
+        _scrubber: &SecretScrubber,
+        _cancel: CancelSignal,
+    ) -> Result<StaticScanOutput, SecurityError> {
+        Err(SecurityError::Store("simulated scanner failure".to_owned()))
+    }
+}
+
+fn seed_workspace_db_with_padded_scans(
+    ws: &Path,
+    scan_count: usize,
+    report_bytes_each: usize,
+) -> u64 {
+    let store = FindingStore::open_in_workspace(ws, None).unwrap();
+    for idx in 0..scan_count {
+        let mut big =
+            build_sample_bundle(&format!("secscan_r3_seed_{idx:02}"), &ws.to_string_lossy());
+        big.report = Some("Z".repeat(report_bytes_each));
+        store.put_bundle(&big).unwrap();
+    }
+    std::fs::metadata(store.db_path()).unwrap().len()
+}
+
+#[tokio::test]
+async fn tool_start_over_budget_failure_and_cancellation_propagate_capability_denied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let grants_16_mib = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+    ];
+
+    // Subcase A: Foreground runner failure after `Running` commit (~9 MiB) cannot afford the
+    // terminal `Failed` commit (~18 MiB > 16 MiB). Must propagate CapabilityDenied instead of
+    // returning `Ok(Failed)` while disk stays `Running`.
+    let ws_fail = tmp.path().join("repo_fg_fail");
+    std::fs::create_dir_all(ws_fail.join("src")).unwrap();
+    std::fs::write(ws_fail.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let fail_seed_len = seed_workspace_db_with_padded_scans(&ws_fail, 3, 3 * 1024 * 1024);
+    assert!(fail_seed_len > 9 * 1024 * 1024 && fail_seed_len < DEFAULT_MAX_WRITE_BYTES);
+
+    let mut fail_cfg = SecurityScanToolConfig::new(&ws_fail);
+    fail_cfg.coordinator.runner = Arc::new(FailingScanRunner);
+    let fail_tool = SecurityScanTool::new(fail_cfg);
+    let fail_plan = fail_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let fail_plan_id = fail_plan.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let fail_err = fail_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "start", "plan_id": fail_plan_id }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .expect_err("over-budget terminal Failed commit must propagate CapabilityDenied");
+    assert!(
+        matches!(fail_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied when terminal Failed commit exceeds 16 MiB, got {fail_err:?}"
+    );
+    assert_eq!(fail_tool.coordinator().active_operation_count(), 0);
+    let fail_disk = FindingStore::open_in_workspace(&ws_fail, None).unwrap();
+    let fail_ops = fail_disk.list_operations(None).unwrap();
+    assert_eq!(fail_ops.len(), 1);
+    assert_eq!(fail_ops[0].state, SecurityOperationState::Reviewing);
+    let fail_scan = fail_disk.get_scan(&fail_ops[0].scan_id).unwrap().unwrap();
+    assert_eq!(fail_scan.status, SecurityScanStatus::Running);
+
+    // Subcase B: Already-cancelled CancelSignal cancels before any `start` disk write occurs
+    // during plan freshness verification (returning `Cancelled` cleanly without leaking active ops).
+    let ws_precancel = tmp.path().join("repo_fg_precancel");
+    std::fs::create_dir_all(ws_precancel.join("src")).unwrap();
+    std::fs::write(ws_precancel.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let precancel_seed_len = seed_workspace_db_with_padded_scans(&ws_precancel, 3, 3 * 1024 * 1024);
+    assert!(precancel_seed_len > 9 * 1024 * 1024 && precancel_seed_len < DEFAULT_MAX_WRITE_BYTES);
+
+    let precancel_tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws_precancel));
+    let precancel_plan = precancel_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let precancel_plan_id = precancel_plan.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (pre_tx, pre_sig) = CancelSignal::channel();
+    let _prev = pre_tx.send_replace(true);
+    let precancel_err = precancel_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "start", "plan_id": precancel_plan_id }),
+                grants_16_mib.clone(),
+            ),
+            tool_context_with_cancel(pre_sig),
+        )
+        .await
+        .expect_err("already-cancelled signal must abort start cleanly");
+    assert!(
+        matches!(precancel_err, SdkError::Cancelled(_)),
+        "expected Cancelled before start write, got {precancel_err:?}"
+    );
+    assert_eq!(precancel_tool.coordinator().active_operation_count(), 0);
+
+    // Subcase C: Foreground mid-scan host cancellation must propagate CapabilityDenied instead
+    // of returning `Ok(Cancelled)` while disk remains `Running`.
+    let ws_midcancel = tmp.path().join("repo_fg_midcancel");
+    std::fs::create_dir_all(ws_midcancel.join("src")).unwrap();
+    std::fs::write(ws_midcancel.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let midcancel_seed_len = seed_workspace_db_with_padded_scans(&ws_midcancel, 3, 3 * 1024 * 1024);
+    assert!(midcancel_seed_len > 9 * 1024 * 1024 && midcancel_seed_len < DEFAULT_MAX_WRITE_BYTES);
+
+    let started = Arc::new(Notify::new());
+    let runner_saw_cancel = Arc::new(AtomicBool::new(false));
+    let mut mid_cfg = SecurityScanToolConfig::new(&ws_midcancel);
+    mid_cfg.coordinator.runner = Arc::new(CancelObservingRunner {
+        started: Arc::clone(&started),
+        runner_saw_cancel: Arc::clone(&runner_saw_cancel),
+    });
+    let mid_tool = Arc::new(SecurityScanTool::new(mid_cfg));
+    let mid_plan = mid_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let mid_plan_id = mid_plan.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (mid_tx, mid_sig) = CancelSignal::channel();
+    let tool_task = Arc::clone(&mid_tool);
+    let grants_task = grants_16_mib;
+    let handle = tokio::spawn(async move {
+        tool_task
+            .execute(
+                invocation_with_grants(
+                    serde_json::json!({ "action": "start", "plan_id": mid_plan_id }),
+                    grants_task,
+                ),
+                tool_context_with_cancel(mid_sig),
+            )
+            .await
+    });
+    started.notified().await;
+    let _prev = mid_tx.send_replace(true);
+
+    let mid_err = handle
+        .await
+        .unwrap()
+        .expect_err("over-budget mid-scan Cancelled commit must propagate CapabilityDenied");
+    assert!(
+        matches!(mid_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied on over-budget mid-scan cancel, got {mid_err:?}"
+    );
+    assert!(runner_saw_cancel.load(Ordering::SeqCst));
+    assert_eq!(mid_tool.coordinator().active_operation_count(), 0);
+    let mid_disk = FindingStore::open_in_workspace(&ws_midcancel, None).unwrap();
+    let mid_ops = mid_disk.list_operations(None).unwrap();
+    assert_eq!(mid_ops.len(), 1);
+    assert_eq!(mid_ops[0].state, SecurityOperationState::Reviewing);
+    let mid_scan = mid_disk.get_scan(&mid_ops[0].scan_id).unwrap().unwrap();
+    assert_eq!(mid_scan.status, SecurityScanStatus::Running);
+}
+
+#[tokio::test]
+async fn background_start_over_budget_failure_and_cancellation_propagate_through_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let grants_16_mib = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+    ];
+
+    // Seed DB to ~5.6 MiB: `Queued` (~5.6 MiB) + `Running` (~5.6 MiB) = ~11.2 MiB <= 16 MiB,
+    // while terminal `Failed` / `Cancelled` (~5.6 MiB) reaches ~16.8 MiB > 16 MiB grant!
+    // Subcase A: Background runner failure.
+    let ws_bg_fail = tmp.path().join("repo_bg_fail");
+    std::fs::create_dir_all(ws_bg_fail.join("src")).unwrap();
+    std::fs::write(ws_bg_fail.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let bg_fail_len = seed_workspace_db_with_padded_scans(&ws_bg_fail, 2, 2_800_000);
+    assert!(
+        bg_fail_len > 5_400_000
+            && bg_fail_len * 2 < DEFAULT_MAX_WRITE_BYTES
+            && bg_fail_len * 3 > DEFAULT_MAX_WRITE_BYTES,
+        "expected ~5.6 MiB seed DB, got {bg_fail_len}"
+    );
+
+    let mut bg_fail_cfg = SecurityScanToolConfig::new(&ws_bg_fail);
+    bg_fail_cfg.coordinator.runner = Arc::new(FailingScanRunner);
+    let bg_fail_tool = SecurityScanTool::new(bg_fail_cfg);
+    let bg_fail_plan = bg_fail_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let bg_fail_plan_id = bg_fail_plan.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let bg_fail_start = bg_fail_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "start",
+                    "plan_id": bg_fail_plan_id,
+                    "background": true
+                }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let bg_fail_op_id = bg_fail_start.details_json["operation"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wait_fail_err = bg_fail_tool
+        .coordinator()
+        .wait(&bg_fail_op_id)
+        .await
+        .expect_err("background over-budget terminal Failed commit must propagate via wait()");
+    assert!(
+        matches!(wait_fail_err, SecurityError::CapabilityDenied(_)),
+        "expected CapabilityDenied from wait(), got {wait_fail_err:?}"
+    );
+    assert_eq!(bg_fail_tool.coordinator().active_operation_count(), 0);
+
+    // Subcase B: Background host cancellation over budget.
+    let ws_bg_cancel = tmp.path().join("repo_bg_cancel");
+    std::fs::create_dir_all(ws_bg_cancel.join("src")).unwrap();
+    std::fs::write(ws_bg_cancel.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let bg_cancel_len = seed_workspace_db_with_padded_scans(&ws_bg_cancel, 2, 2_800_000);
+    assert!(
+        bg_cancel_len > 5_400_000
+            && bg_cancel_len * 2 < DEFAULT_MAX_WRITE_BYTES
+            && bg_cancel_len * 3 > DEFAULT_MAX_WRITE_BYTES
+    );
+
+    let started = Arc::new(Notify::new());
+    let runner_saw_cancel = Arc::new(AtomicBool::new(false));
+    let mut bg_cancel_cfg = SecurityScanToolConfig::new(&ws_bg_cancel);
+    bg_cancel_cfg.coordinator.runner = Arc::new(CancelObservingRunner {
+        started: Arc::clone(&started),
+        runner_saw_cancel: Arc::clone(&runner_saw_cancel),
+    });
+    let bg_cancel_tool = SecurityScanTool::new(bg_cancel_cfg);
+    let bg_cancel_plan = bg_cancel_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let bg_cancel_plan_id = bg_cancel_plan.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (cancel_tx, cancel_sig) = CancelSignal::channel();
+    let bg_cancel_start = bg_cancel_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "start",
+                    "plan_id": bg_cancel_plan_id,
+                    "background": true
+                }),
+                grants_16_mib,
+            ),
+            tool_context_with_cancel(cancel_sig),
+        )
+        .await
+        .unwrap();
+    let bg_cancel_op_id = bg_cancel_start.details_json["operation"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    started.notified().await;
+    let _prev = cancel_tx.send_replace(true);
+    let wait_cancel_err = bg_cancel_tool
+        .coordinator()
+        .wait(&bg_cancel_op_id)
+        .await
+        .expect_err("background over-budget terminal Cancelled commit must propagate via wait()");
+    assert!(
+        matches!(wait_cancel_err, SecurityError::CapabilityDenied(_)),
+        "expected CapabilityDenied from wait() on cancel, got {wait_cancel_err:?}"
+    );
+    assert!(runner_saw_cancel.load(Ordering::SeqCst));
+    assert_eq!(bg_cancel_tool.coordinator().active_operation_count(), 0);
+}
+
+#[tokio::test]
+async fn coordinator_propagates_non_capability_terminal_upsert_and_commit_failures() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo_limit");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let setup_coord = SecurityCoordinator::new_lazy(SecurityCoordinatorConfig::new(&ws));
+    let plan = setup_coord
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    drop(setup_coord);
+
+    // Reopen the store with a 1 KiB ceiling so both the initial `Running` commit and the fallback
+    // `update_snapshot_state` upsert fail with `LimitExceeded` (non-CapabilityDenied).
+    let tight_store = Arc::new(
+        FindingStore::open_in_workspace(&ws, None)
+            .unwrap()
+            .with_max_write_bytes(1024),
+    );
+    let coord = SecurityCoordinator::with_store(SecurityCoordinatorConfig::new(&ws), tight_store);
+    let err = coord
+        .start(
+            &SecurityStartRequest::foreground(plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .expect_err(
+            "when terminal Failed upsert itself fails, start() must propagate the persistence error",
+        );
+    assert!(
+        matches!(err, SecurityError::LimitExceeded(_)),
+        "expected LimitExceeded when fallback terminal upsert fails, got {err:?}"
+    );
+    assert_eq!(coord.active_operation_count(), 0);
+
+    // Also verify post-`Running` terminal persistence failure (non-CapabilityDenied PathViolation)
+    // across all three terminal branches: runner Ok, runner Cancelled, and runner Err.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        #[derive(Debug)]
+        enum SwapRunnerOutcome {
+            Complete,
+            Cancel,
+            Fail,
+        }
+
+        #[derive(Debug)]
+        struct SwapOnRunRunner {
+            security_dir: std::path::PathBuf,
+            moved_dir: std::path::PathBuf,
+            outside_dir: std::path::PathBuf,
+            outcome: SwapRunnerOutcome,
+        }
+
+        #[async_trait]
+        impl SecurityScanRunner for SwapOnRunRunner {
+            async fn run_scan(
+                &self,
+                _workspace_root: &Path,
+                _plan: &SecurityScanPlan,
+                _scan_id: &str,
+                _created_at: &str,
+                _scrubber: &SecretScrubber,
+                _cancel: CancelSignal,
+            ) -> Result<StaticScanOutput, SecurityError> {
+                std::fs::rename(&self.security_dir, &self.moved_dir).unwrap();
+                symlink(&self.outside_dir, &self.security_dir).unwrap();
+                match self.outcome {
+                    SwapRunnerOutcome::Complete => Ok(StaticScanOutput::complete(Vec::new(), 1, 8)),
+                    SwapRunnerOutcome::Cancel => {
+                        Err(SecurityError::Cancelled("cancelled mid-scan".to_owned()))
+                    }
+                    SwapRunnerOutcome::Fail => {
+                        Err(SecurityError::Store("runner failed mid-scan".to_owned()))
+                    }
+                }
+            }
+        }
+
+        for (label, outcome) in [
+            ("complete", SwapRunnerOutcome::Complete),
+            ("cancel", SwapRunnerOutcome::Cancel),
+            ("fail", SwapRunnerOutcome::Fail),
+        ] {
+            let ws_swap = tmp.path().join(format!("repo_post_run_swap_{label}"));
+            std::fs::create_dir_all(ws_swap.join("src")).unwrap();
+            std::fs::write(ws_swap.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+            let outside = tmp.path().join(format!("outside_post_run_{label}"));
+            std::fs::create_dir_all(&outside).unwrap();
+            let moved = tmp.path().join(format!("moved_post_run_{label}"));
+
+            let mut cfg = SecurityCoordinatorConfig::new(&ws_swap);
+            cfg.runner = Arc::new(SwapOnRunRunner {
+                security_dir: ws_swap.join(".oms/security"),
+                moved_dir: moved,
+                outside_dir: outside.clone(),
+                outcome,
+            });
+            let swap_coord = SecurityCoordinator::new_lazy(cfg);
+            let swap_plan = swap_coord
+                .preflight(&SecurityPreflightRequest::default())
+                .unwrap();
+            let swap_err = swap_coord
+                .start(
+                    &SecurityStartRequest::foreground(swap_plan.id),
+                    CancelSignal::never(),
+                )
+                .await
+                .expect_err("post-Running terminal PathViolation must propagate, never return Ok");
+            assert!(
+                matches!(swap_err, SecurityError::PathViolation(_)),
+                "expected PathViolation for post-Running {label} persistence failure, got {swap_err:?}"
+            );
+            assert_eq!(swap_coord.active_operation_count(), 0);
+            assert!(
+                std::fs::read_dir(&outside).unwrap().next().is_none(),
+                "outside directory must remain empty on post-Running {label} swap"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn finding_store_live_concurrent_workspace_root_swap_during_oms_prep_never_touches_outside() {
+    use std::{
+        os::unix::fs::{PermissionsExt, symlink},
+        sync::Barrier,
+    };
+
+    for precreate_oms in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        let outside = tmp.path().join("outside_ws_race");
+        let moved_aside = tmp.path().join("moved_ws_race");
+
+        let iterations = 24;
+        for iter in 0..iterations {
+            if ws.exists() || std::fs::symlink_metadata(&ws).is_ok() {
+                if std::fs::symlink_metadata(&ws).is_ok_and(|meta| meta.file_type().is_symlink()) {
+                    std::fs::remove_file(&ws).unwrap();
+                } else {
+                    std::fs::remove_dir_all(&ws).unwrap();
+                }
+            }
+            if moved_aside.exists() {
+                std::fs::remove_dir_all(&moved_aside).unwrap();
+            }
+            if outside.exists() {
+                std::fs::remove_dir_all(&outside).unwrap();
+            }
+
+            std::fs::create_dir_all(&ws).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            if precreate_oms {
+                let ws_oms = ws.join(".oms");
+                std::fs::create_dir_all(&ws_oms).unwrap();
+                std::fs::set_permissions(&ws_oms, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let outside_oms = outside.join(".oms");
+                std::fs::create_dir_all(&outside_oms).unwrap();
+                std::fs::set_permissions(&outside_oms, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                std::fs::write(outside_oms.join("sentinel.txt"), b"outside-sentinel").unwrap();
+            }
+
+            let barrier = Arc::new(Barrier::new(2));
+            let swap_barrier = Arc::clone(&barrier);
+            let swap_ws = ws.clone();
+            let swap_moved = moved_aside.clone();
+            let swap_outside = outside.clone();
+
+            let attacker = std::thread::spawn(move || {
+                swap_barrier.wait();
+                if std::fs::rename(&swap_ws, &swap_moved).is_ok() {
+                    drop(symlink(&swap_outside, &swap_ws));
+                }
+            });
+
+            barrier.wait();
+            if let Err(err) = FindingStore::open_in_workspace(&ws, None) {
+                assert!(
+                    matches!(err, SecurityError::PathViolation(_) | SecurityError::Io(_)),
+                    "failed live workspace-root swap (precreate_oms={precreate_oms}, iter={iter}) must fail closed, got {err:?}"
+                );
+            }
+
+            attacker.join().unwrap();
+
+            if precreate_oms {
+                let outside_oms = outside.join(".oms");
+                assert_eq!(
+                    std::fs::symlink_metadata(&outside_oms)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o755,
+                    "outside `.oms` must never be chmodded during live workspace swap (iter {iter})"
+                );
+                assert_eq!(
+                    std::fs::read(outside_oms.join("sentinel.txt")).unwrap(),
+                    b"outside-sentinel"
+                );
+                let entries: Vec<_> = std::fs::read_dir(&outside_oms)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                assert_eq!(entries, vec!["sentinel.txt".to_owned()]);
+            } else {
+                assert!(
+                    std::fs::read_dir(&outside).unwrap().next().is_none(),
+                    "outside directory must stay empty during live workspace swap (iter {iter})"
+                );
+                assert_eq!(
+                    std::fs::symlink_metadata(&outside)
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o755
+                );
+            }
+        }
+    }
+}
+
+async fn wait_for_zero_active_ops(coordinator: &SecurityCoordinator) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while coordinator.active_operation_count() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for background operation to finish and prune"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn background_over_budget_failure_and_cancellation_propagate_after_task_exit_on_status_and_wait()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let grants_16_mib = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+    ];
+    let read_only_grants = vec![tree_read_grant()];
+
+    // Subcase A: Over-budget background failure finishes and prunes on worker thread BEFORE
+    // caller invokes `action="status"`, `coordinator.status()`, or `coordinator.wait()`.
+    let ws_fail = tmp.path().join("repo_mt_bg_fail");
+    std::fs::create_dir_all(ws_fail.join("src")).unwrap();
+    std::fs::write(ws_fail.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let fail_seed_len = seed_workspace_db_with_padded_scans(&ws_fail, 2, 2_800_000);
+    assert!(
+        fail_seed_len > 5_400_000
+            && fail_seed_len * 2 < DEFAULT_MAX_WRITE_BYTES
+            && fail_seed_len * 3 > DEFAULT_MAX_WRITE_BYTES
+    );
+
+    let mut fail_cfg = SecurityScanToolConfig::new(&ws_fail);
+    fail_cfg.coordinator.runner = Arc::new(FailingScanRunner);
+    let fail_tool = SecurityScanTool::new(fail_cfg);
+    let fail_plan = fail_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let fail_plan_id = fail_plan.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let fail_start = fail_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "start",
+                    "plan_id": fail_plan_id,
+                    "background": true
+                }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let fail_op_id = fail_start.details_json["operation"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fail_scan_id = fail_start.details_json["operation"]["scan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Wait until the spawned background task has fully exited and pruned itself from `active_ops`.
+    wait_for_zero_active_ops(fail_tool.coordinator()).await;
+
+    let fail_status_tool_err = fail_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "status", "operation_id": fail_op_id }),
+                read_only_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .expect_err(
+            "post-exit action=status must propagate CapabilityDenied, not fabricate Failed",
+        );
+    assert!(
+        matches!(fail_status_tool_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied from post-exit action=status, got {fail_status_tool_err:?}"
+    );
+    let fail_status_coord_err = fail_tool
+        .coordinator()
+        .status(&fail_op_id)
+        .expect_err("post-exit coordinator.status() must propagate CapabilityDenied without unmetered disk recovery");
+    assert!(matches!(
+        fail_status_coord_err,
+        SecurityError::CapabilityDenied(_)
+    ));
+    let fail_wait_err = fail_tool
+        .coordinator()
+        .wait(&fail_op_id)
+        .await
+        .expect_err("post-exit coordinator.wait() must propagate CapabilityDenied without unmetered disk recovery");
+    assert!(matches!(fail_wait_err, SecurityError::CapabilityDenied(_)));
+
+    // Confirm zero unmetered disk overwrite occurred: disk remains Reviewing / Running.
+    let fail_disk = FindingStore::open_in_workspace(&ws_fail, None).unwrap();
+    let persisted_fail_op = fail_disk.get_operation(&fail_op_id).unwrap().unwrap();
+    assert_eq!(persisted_fail_op.state, SecurityOperationState::Reviewing);
+    let persisted_fail_scan = fail_disk.get_scan(&fail_scan_id).unwrap().unwrap();
+    assert_eq!(persisted_fail_scan.status, SecurityScanStatus::Running);
+
+    // Subcase B: Over-budget background host cancellation finishes and prunes on worker thread
+    // BEFORE caller invokes `action="status"`, `coordinator.status()`, or `coordinator.wait()`.
+    let ws_cancel = tmp.path().join("repo_mt_bg_cancel");
+    std::fs::create_dir_all(ws_cancel.join("src")).unwrap();
+    std::fs::write(ws_cancel.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    let cancel_seed_len = seed_workspace_db_with_padded_scans(&ws_cancel, 2, 2_800_000);
+    assert!(
+        cancel_seed_len > 5_400_000
+            && cancel_seed_len * 2 < DEFAULT_MAX_WRITE_BYTES
+            && cancel_seed_len * 3 > DEFAULT_MAX_WRITE_BYTES
+    );
+
+    let started = Arc::new(Notify::new());
+    let runner_saw_cancel = Arc::new(AtomicBool::new(false));
+    let mut cancel_cfg = SecurityScanToolConfig::new(&ws_cancel);
+    cancel_cfg.coordinator.runner = Arc::new(CancelObservingRunner {
+        started: Arc::clone(&started),
+        runner_saw_cancel: Arc::clone(&runner_saw_cancel),
+    });
+    let cancel_tool = SecurityScanTool::new(cancel_cfg);
+    let cancel_plan = cancel_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let cancel_plan_id = cancel_plan.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (cancel_tx, cancel_sig) = CancelSignal::channel();
+    let cancel_start = cancel_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "start",
+                    "plan_id": cancel_plan_id,
+                    "background": true
+                }),
+                grants_16_mib,
+            ),
+            tool_context_with_cancel(cancel_sig),
+        )
+        .await
+        .unwrap();
+    let cancel_op_id = cancel_start.details_json["operation"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cancel_scan_id = cancel_start.details_json["operation"]["scan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    started.notified().await;
+    let _prev = cancel_tx.send_replace(true);
+    wait_for_zero_active_ops(cancel_tool.coordinator()).await;
+    assert!(runner_saw_cancel.load(Ordering::SeqCst));
+
+    let cancel_status_tool_err = cancel_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "status", "operation_id": cancel_op_id }),
+                read_only_grants,
+            ),
+            tool_context(),
+        )
+        .await
+        .expect_err(
+            "post-exit action=status on cancelled op must propagate CapabilityDenied, not fabricate Failed",
+        );
+    assert!(
+        matches!(cancel_status_tool_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied from post-exit action=status on cancel, got {cancel_status_tool_err:?}"
+    );
+    let cancel_wait_err = cancel_tool
+        .coordinator()
+        .wait(&cancel_op_id)
+        .await
+        .expect_err("post-exit wait() on cancelled op must propagate CapabilityDenied");
+    assert!(matches!(
+        cancel_wait_err,
+        SecurityError::CapabilityDenied(_)
+    ));
+
+    let cancel_disk = FindingStore::open_in_workspace(&ws_cancel, None).unwrap();
+    let persisted_cancel_op = cancel_disk.get_operation(&cancel_op_id).unwrap().unwrap();
+    assert_eq!(persisted_cancel_op.state, SecurityOperationState::Reviewing);
+    let persisted_cancel_scan = cancel_disk.get_scan(&cancel_scan_id).unwrap().unwrap();
+    assert_eq!(persisted_cancel_scan.status, SecurityScanStatus::Running);
+}

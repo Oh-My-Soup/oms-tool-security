@@ -7,6 +7,7 @@
 //! metering against `FsWrite` capability grants.
 
 mod schema;
+mod sqlite_dir;
 mod sqlite_open;
 mod sqlite_paths;
 mod validate;

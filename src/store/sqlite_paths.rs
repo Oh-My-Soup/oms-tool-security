@@ -4,6 +4,8 @@
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::{
     fs::{self, File},
     io::ErrorKind,
@@ -17,6 +19,9 @@ use oms_platform_user::{canonicalize, home_dir, private};
 #[cfg(any(not(unix), test))]
 use sha2::{Digest, Sha256};
 
+use super::sqlite_dir::{
+    pin_standalone_parent, pin_workspace_and_open_oms_readonly, pin_workspace_and_prepare_oms,
+};
 use crate::error::SecurityError;
 
 /// SQLite companion sidecar suffixes refused whenever pre-planted as symlinks or special files.
@@ -56,6 +61,10 @@ pub(crate) struct WorkspaceAnchor {
     pub(crate) ws_rel_db_path: String,
     pub(crate) ws_rel_lock_path: String,
     pub(crate) canon_oms: PathBuf,
+    #[cfg(unix)]
+    pub(crate) pinned_ws_id: FileIdentity,
+    #[cfg(unix)]
+    pub(crate) pinned_oms_id: FileIdentity,
 }
 
 /// Prepared handles and relative paths returned by [`prepare_storage`] or
@@ -67,13 +76,12 @@ pub(crate) struct PreparedStoragePaths {
     pub(crate) rel_lock_path: String,
     pub(crate) create_parents_on_write: bool,
     pub(crate) workspace_anchor: Option<WorkspaceAnchor>,
-    #[cfg(unix)]
-    pub(crate) pinned_dir_id: Option<FileIdentity>,
 }
 
 #[cfg(all(test, unix))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenRaceStage {
+    BeforeOmsPrepare,
     BeforeOmsPin,
     AfterOmsPinBeforeLock,
     AfterLockBeforeCommit,
@@ -120,6 +128,16 @@ pub(crate) fn prepare_storage(
     }
 }
 
+struct ReadonlyOmsPin {
+    oms_component: String,
+    oms_abs: PathBuf,
+    oms_confined: ConfinedRoot,
+    #[cfg(unix)]
+    pinned_ws_id: FileIdentity,
+    #[cfg(unix)]
+    pinned_oms_id: FileIdentity,
+}
+
 /// Prepare a strictly read-only workspace storage handle without creating any directory,
 /// tightening permissions, or writing any file. Returns `Ok(None)` when the workspace, any
 /// ancestor directory, or the database file does not yet exist (or is 0 bytes).
@@ -129,13 +147,11 @@ pub(crate) fn prepare_workspace_storage_readonly(
 ) -> Result<Option<PreparedStoragePaths>, SecurityError> {
     let _db_name = validate_db_filename(db_path)?;
     match fs::symlink_metadata(workspace_root) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if !fs::metadata(workspace_root)?.is_dir() {
-                return Err(SecurityError::PathViolation(format!(
-                    "workspace root `{}` must be a directory",
-                    workspace_root.display()
-                )));
-            }
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => {
+            return Err(SecurityError::PathViolation(format!(
+                "workspace root `{}` must not be a symlink",
+                workspace_root.display()
+            )));
         }
         Ok(meta) if !meta.is_dir() => {
             return Err(SecurityError::PathViolation(format!(
@@ -148,21 +164,40 @@ pub(crate) fn prepare_workspace_storage_readonly(
         Err(err) => return Err(SecurityError::Io(err)),
     }
 
-    let canon_ws = canonicalize(workspace_root).map_err(|io_err| {
-        SecurityError::PathViolation(format!(
-            "unable to canonicalize workspace root `{}`: {io_err}",
-            workspace_root.display()
-        ))
-    })?;
+    let canon_ws = resolve_verified_workspace_root(workspace_root)?;
     let rel_components = workspace_relative_components(db_path, workspace_root, &canon_ws)?;
     let uses_oms_root = classify_workspace_parent_components(&rel_components, db_path)?;
-    let ws_confined = ConfinedRoot::open(&canon_ws)?;
-
-    // Verify all ancestor directories exist and are non-symlink directories strictly via
-    // `ws_confined` without touching permissions or creating anything.
     let parent_components = rel_components
         .get(..rel_components.len().saturating_sub(1))
         .unwrap_or(&[]);
+
+    let (ws_confined, oms_pinned_opt) = if uses_oms_root {
+        let Some(oms_component) = rel_components.first() else {
+            return Ok(None);
+        };
+        let oms_abs = canon_ws.join(oms_component);
+        let Some(pinned) = pin_workspace_and_open_oms_readonly(&canon_ws, oms_component, &oms_abs)?
+        else {
+            return Ok(None);
+        };
+        (
+            pinned.ws_confined,
+            Some(ReadonlyOmsPin {
+                oms_component: oms_component.clone(),
+                oms_abs,
+                oms_confined: pinned.oms_confined,
+                #[cfg(unix)]
+                pinned_ws_id: pinned.pinned_ws_id,
+                #[cfg(unix)]
+                pinned_oms_id: pinned.pinned_oms_id,
+            }),
+        )
+    } else {
+        (ConfinedRoot::open(&canon_ws)?, None)
+    };
+
+    // Verify all ancestor directories exist and are non-symlink directories strictly via
+    // `ws_confined` without touching permissions or creating anything.
     let mut accum = String::new();
     let mut rel_parent_steps_ws = Vec::with_capacity(parent_components.len());
     for comp in parent_components {
@@ -211,7 +246,7 @@ pub(crate) fn prepare_workspace_storage_readonly(
         Err(err) => return Err(SecurityError::from(err)),
     }
 
-    if !uses_oms_root {
+    let Some(oms_pin) = oms_pinned_opt else {
         let mut target_path = canon_ws;
         for comp in &rel_components {
             target_path.push(comp);
@@ -224,63 +259,52 @@ pub(crate) fn prepare_workspace_storage_readonly(
             rel_db_path: ws_rel_db_path,
             create_parents_on_write: false,
             workspace_anchor: None,
-            #[cfg(unix)]
-            pinned_dir_id: None,
         }));
-    }
-
-    let Some(oms_component) = rel_components.first() else {
-        return Ok(None);
     };
-    let oms_abs = canon_ws.join(oms_component);
-    let canon_oms = canonicalize(&oms_abs).map_err(|io_err| {
+
+    let canon_oms = canonicalize(&oms_pin.oms_abs).map_err(|io_err| {
         SecurityError::PathViolation(format!(
             "unable to canonicalize `.oms` directory `{}`: {io_err}",
-            oms_abs.display()
+            oms_pin.oms_abs.display()
         ))
     })?;
-    if canon_oms != oms_abs || !canon_oms.starts_with(&canon_ws) {
+    if canon_oms != oms_pin.oms_abs || !canon_oms.starts_with(&canon_ws) {
         return Err(SecurityError::PathViolation(format!(
             "canonical `.oms` directory `{}` escapes workspace root `{}`",
             canon_oms.display(),
             canon_ws.display()
         )));
     }
-    let oms_confined = ConfinedRoot::open(&canon_oms)?;
     let sub_components = rel_components.get(1..).unwrap_or(&[]);
     let rel_db_path = sub_components.join("/");
     let ws_rel_lock_path = format!("{ws_rel_db_path}{LOCK_FILE_SUFFIX}");
     let anchor = WorkspaceAnchor {
         canon_ws,
         ws_confined,
-        oms_component: oms_component.clone(),
+        oms_component: oms_pin.oms_component,
         rel_parent_steps_ws,
         ws_rel_db_path,
         ws_rel_lock_path,
         canon_oms: canon_oms.clone(),
+        #[cfg(unix)]
+        pinned_ws_id: oms_pin.pinned_ws_id,
+        #[cfg(unix)]
+        pinned_oms_id: oms_pin.pinned_oms_id,
     };
     verify_workspace_ancestors(&anchor)?;
-    #[cfg(unix)]
-    let pinned_dir_id = Some(require_regular_or_dir_identity(
-        &canon_oms,
-        true,
-        "SQLite `.oms` directory",
-    )?);
 
     let mut target_path = canon_oms;
     for comp in sub_components {
         target_path.push(comp);
     }
-    verify_db_and_sidecars(&oms_confined, &rel_db_path, Some(&anchor), true)?;
+    verify_db_and_sidecars(&oms_pin.oms_confined, &rel_db_path, Some(&anchor), true)?;
     Ok(Some(PreparedStoragePaths {
         target_path,
-        storage_root: oms_confined,
+        storage_root: oms_pin.oms_confined,
         rel_lock_path: format!("{rel_db_path}{LOCK_FILE_SUFFIX}"),
         rel_db_path,
         create_parents_on_write: false,
         workspace_anchor: Some(anchor),
-        #[cfg(unix)]
-        pinned_dir_id,
     }))
 }
 
@@ -290,22 +314,17 @@ fn prepare_workspace_storage(
     #[cfg(all(test, unix))] race_hook: Option<&dyn Fn(OpenRaceStage)>,
 ) -> Result<PreparedStoragePaths, SecurityError> {
     ensure_workspace_root_dir(workspace_root)?;
-    let canon_ws = canonicalize(workspace_root).map_err(|io_err| {
-        SecurityError::PathViolation(format!(
-            "unable to canonicalize workspace root `{}`: {io_err}",
-            workspace_root.display()
-        ))
-    })?;
+    let canon_ws = resolve_verified_workspace_root(workspace_root)?;
     let rel_components = workspace_relative_components(db_path, workspace_root, &canon_ws)?;
     let uses_oms_root = classify_workspace_parent_components(&rel_components, db_path)?;
     let parent_components = rel_components
         .get(..rel_components.len().saturating_sub(1))
         .unwrap_or(&[]);
-    let ws_confined = ConfinedRoot::open(&canon_ws)?;
 
     if !uses_oms_root {
         // Non-`.oms` workspace path: pin directly to `ws_confined` so every directory create,
         // lockfile, read, and atomic commit stays strictly handle-relative to the workspace root.
+        let ws_confined = ConfinedRoot::open(&canon_ws)?;
         let mut accum = String::new();
         for comp in parent_components {
             if !accum.is_empty() {
@@ -341,16 +360,13 @@ fn prepare_workspace_storage(
             rel_db_path,
             create_parents_on_write: true,
             workspace_anchor: None,
-            #[cfg(unix)]
-            pinned_dir_id: None,
         });
     }
 
-    // Top-level `.oms/...` workspace path: create/tighten ONLY immediate child `<canon_ws>/.oms`
-    // (depth 1: zero intermediate workspace components, so kernel `O_NOFOLLOW` /
-    // `FILE_FLAG_OPEN_REPARSE_POINT` atomically prevents symlink/junction redirection and closes
-    // multi-level ABA swaps). All deeper directories (e.g., `security/`) are created and accessed
-    // strictly handle-relatively through `oms_confined`.
+    // Top-level `.oms/...` workspace path: pin `canon_ws` first and create, verify, tighten, and
+    // pin depth-1 `<canon_ws>/.oms` handle-relatively via `sqlite_dir` (zero ambient create/chmod
+    // after stat). All deeper directories (e.g., `security/`) are created and accessed strictly
+    // handle-relatively through `oms_confined`.
     let Some(oms_component) = rel_components.first() else {
         return Err(SecurityError::PathViolation(format!(
             "SQLite database path `{}` must reference a file inside workspace",
@@ -358,37 +374,15 @@ fn prepare_workspace_storage(
         )));
     };
     let oms_abs = canon_ws.join(oms_component);
-    ensure_confined_private_oms_root(&ws_confined, oms_component, &oms_abs)?;
-
-    let canon_oms = canonicalize(&oms_abs).map_err(|io_err| {
-        SecurityError::PathViolation(format!(
-            "unable to canonicalize verified `.oms` directory `{}`: {io_err}",
-            oms_abs.display()
-        ))
-    })?;
-    if canon_oms != oms_abs || !canon_oms.starts_with(&canon_ws) {
-        return Err(SecurityError::PathViolation(format!(
-            "canonical `.oms` directory `{}` escapes workspace root `{}`",
-            canon_oms.display(),
-            canon_ws.display()
-        )));
-    }
-    if !is_shared_dir(&canon_oms) {
-        private::check_owner_only(&canon_oms).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "untrusted `.oms` directory `{}`: {io_err}",
-                canon_oms.display()
-            ))
-        })?;
-    }
-
-    #[cfg(all(test, unix))]
-    if let Some(hook) = race_hook {
-        hook(OpenRaceStage::BeforeOmsPin);
-    }
-
-    // Kernel-enforced `O_DIRECTORY | O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` on depth-1 `.oms`.
-    let oms_confined = ConfinedRoot::open(&canon_oms)?;
+    let pinned = pin_workspace_and_prepare_oms(
+        &canon_ws,
+        oms_component,
+        &oms_abs,
+        #[cfg(all(test, unix))]
+        race_hook,
+    )?;
+    let ws_confined = pinned.ws_confined;
+    let oms_confined = pinned.oms_confined;
 
     // Build full list of workspace-relative parent steps (e.g. `[".oms", ".oms/security"]`) and
     // verify any already-existing nested directories strictly through `oms_confined`.
@@ -437,18 +431,15 @@ fn prepare_workspace_storage(
         rel_parent_steps_ws,
         ws_rel_db_path,
         ws_rel_lock_path,
-        canon_oms: canon_oms.clone(),
+        canon_oms: oms_abs.clone(),
+        #[cfg(unix)]
+        pinned_ws_id: pinned.pinned_ws_id,
+        #[cfg(unix)]
+        pinned_oms_id: pinned.pinned_oms_id,
     };
     verify_workspace_ancestors(&anchor)?;
 
-    #[cfg(unix)]
-    let pinned_dir_id = Some(require_regular_or_dir_identity(
-        &canon_oms,
-        true,
-        "SQLite `.oms` directory",
-    )?);
-
-    let mut target_path = canon_oms;
+    let mut target_path = oms_abs;
     for comp in sub_components {
         target_path.push(comp);
     }
@@ -460,8 +451,6 @@ fn prepare_workspace_storage(
         rel_db_path,
         create_parents_on_write: true,
         workspace_anchor: Some(anchor),
-        #[cfg(unix)]
-        pinned_dir_id,
     })
 }
 
@@ -508,29 +497,7 @@ fn prepare_standalone_storage(
             parent.display()
         ))
     })?;
-    if !is_shared_dir(&canon_parent) {
-        private::check_owner_only(&canon_parent).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "untrusted SQLite parent directory `{}`: {io_err}",
-                canon_parent.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        private::restrict_existing(&canon_parent).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "failed restricting SQLite parent directory `{}`: {io_err}",
-                canon_parent.display()
-            ))
-        })?;
-    }
-
-    let parent_confined = ConfinedRoot::open(&canon_parent)?;
-    #[cfg(unix)]
-    let pinned_dir_id = Some(require_regular_or_dir_identity(
-        &canon_parent,
-        true,
-        "SQLite parent directory",
-    )?);
+    let parent_confined = pin_standalone_parent(&canon_parent)?;
     let target_path = canon_parent.join(db_name);
     verify_db_and_sidecars(&parent_confined, db_name, None, false)?;
 
@@ -541,8 +508,6 @@ fn prepare_standalone_storage(
         rel_lock_path: format!("{db_name}{LOCK_FILE_SUFFIX}"),
         create_parents_on_write: false,
         workspace_anchor: None,
-        #[cfg(unix)]
-        pinned_dir_id,
     })
 }
 
@@ -616,81 +581,26 @@ fn workspace_relative_components(
     Ok(components)
 }
 
-/// Ensure immediate depth-1 `<canon_ws>/.oms` exists as a private owner-only directory (`0o700` on
-/// Unix; owner-only inherited `OICI` ACL on Windows). Because `.oms` is a direct child of
-/// `canon_ws`, every OS check refuses symlinks/junctions atomically at the leaf.
-fn ensure_confined_private_oms_root(
-    ws_confined: &ConfinedRoot,
-    oms_component: &str,
-    oms_abs: &Path,
-) -> Result<(), SecurityError> {
-    match ws_confined.stat_entry(oms_component) {
-        Ok(info) if info.kind == EntryKind::Directory => {
-            private::check_owner_only(oms_abs).map_err(|io_err| {
-                SecurityError::PathViolation(format!(
-                    "untrusted `.oms` directory `{}`: {io_err}",
-                    oms_abs.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            if !is_shared_dir(oms_abs) {
-                private::restrict_existing(oms_abs).map_err(|io_err| {
-                    SecurityError::PathViolation(format!(
-                        "failed tightening `.oms` directory `{}`: {io_err}",
-                        oms_abs.display()
-                    ))
-                })?;
-            }
-            Ok(())
-        }
-        Ok(info) if info.kind == EntryKind::Symlink => Err(SecurityError::PathViolation(format!(
-            "SQLite `.oms` directory `{}` must not be a symlink",
-            oms_abs.display()
-        ))),
-        Ok(_) => Err(SecurityError::PathViolation(format!(
-            "SQLite `.oms` path `{}` must be a directory",
-            oms_abs.display()
-        ))),
-        Err(FsSafeError::NotFound { .. }) => {
-            private::create_trusted_dir(oms_abs).map_err(|io_err| {
-                SecurityError::PathViolation(format!(
-                    "failed creating private `.oms` directory `{}`: {io_err}",
-                    oms_abs.display()
-                ))
-            })?;
-            let created = ws_confined.stat_entry(oms_component)?;
-            if created.kind != EntryKind::Directory {
-                return Err(SecurityError::PathViolation(format!(
-                    "SQLite `.oms` directory `{}` is not a real directory after creation",
-                    oms_abs.display()
-                )));
-            }
-            #[cfg(unix)]
-            if !is_shared_dir(oms_abs) {
-                private::restrict_existing(oms_abs).map_err(|io_err| {
-                    SecurityError::PathViolation(format!(
-                        "failed tightening `.oms` directory `{}`: {io_err}",
-                        oms_abs.display()
-                    ))
-                })?;
-            }
-            Ok(())
-        }
-        Err(err) => Err(SecurityError::from(err)),
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
     }
 }
 
 fn ensure_workspace_root_dir(ws_root: &Path) -> Result<(), SecurityError> {
     match fs::symlink_metadata(ws_root) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let target_meta = fs::metadata(ws_root)?;
-            if !target_meta.is_dir() {
-                return Err(SecurityError::PathViolation(format!(
-                    "workspace root `{}` must be a directory",
-                    ws_root.display()
-                )));
-            }
-            Ok(())
+        Ok(meta) if is_symlink_or_reparse_point(&meta) => {
+            Err(SecurityError::PathViolation(format!(
+                "workspace root `{}` must not be a symlink",
+                ws_root.display()
+            )))
         }
         Ok(meta) if !meta.is_dir() => Err(SecurityError::PathViolation(format!(
             "workspace root `{}` must be a directory",
@@ -705,7 +615,66 @@ fn ensure_workspace_root_dir(ws_root: &Path) -> Result<(), SecurityError> {
     }
 }
 
+/// Canonicalize `workspace_root` (preserving OS ancestor symlinks such as macOS
+/// `/var -> /private/var`) while refusing a symlinked `workspace_root` leaf and verifying on Unix
+/// that `workspace_root` and its canonical path still refer to the exact same directory inode.
+fn resolve_verified_workspace_root(workspace_root: &Path) -> Result<PathBuf, SecurityError> {
+    #[cfg(unix)]
+    let pre_id = require_regular_or_dir_identity(workspace_root, true, "workspace root")?;
+    let canon_ws = canonicalize(workspace_root).map_err(|io_err| {
+        SecurityError::PathViolation(format!(
+            "unable to canonicalize workspace root `{}`: {io_err}",
+            workspace_root.display()
+        ))
+    })?;
+    let post_meta = fs::symlink_metadata(workspace_root).map_err(|io_err| {
+        SecurityError::PathViolation(format!(
+            "unable to re-verify workspace root `{}`: {io_err}",
+            workspace_root.display()
+        ))
+    })?;
+    if is_symlink_or_reparse_point(&post_meta) || !post_meta.is_dir() {
+        return Err(SecurityError::PathViolation(format!(
+            "workspace root `{}` must be a non-symlink directory",
+            workspace_root.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let post_id = FileIdentity {
+            dev: post_meta.dev(),
+            ino: post_meta.ino(),
+        };
+        let canon_id = require_regular_or_dir_identity(&canon_ws, true, "workspace root")?;
+        if post_id != pre_id || canon_id != pre_id {
+            return Err(SecurityError::PathViolation(format!(
+                "workspace root `{}` was replaced concurrently during canonicalization",
+                workspace_root.display()
+            )));
+        }
+    }
+    Ok(canon_ws)
+}
+
 pub(crate) fn verify_workspace_ancestors(anchor: &WorkspaceAnchor) -> Result<(), SecurityError> {
+    #[cfg(unix)]
+    {
+        let current_ws = require_regular_or_dir_identity(&anchor.canon_ws, true, "workspace root")?;
+        if current_ws != anchor.pinned_ws_id {
+            return Err(SecurityError::PathViolation(format!(
+                "workspace root `{}` was replaced concurrently",
+                anchor.canon_ws.display()
+            )));
+        }
+        let current_oms =
+            require_regular_or_dir_identity(&anchor.canon_oms, true, "SQLite `.oms` directory")?;
+        if current_oms != anchor.pinned_oms_id {
+            return Err(SecurityError::PathViolation(format!(
+                "SQLite `.oms` directory `{}` was replaced concurrently",
+                anchor.canon_oms.display()
+            )));
+        }
+    }
     let oms_info = anchor.ws_confined.stat_entry(&anchor.oms_component)?;
     if oms_info.kind != EntryKind::Directory {
         return Err(SecurityError::PathViolation(format!(
@@ -724,6 +693,19 @@ pub(crate) fn verify_workspace_ancestors(anchor: &WorkspaceAnchor) -> Result<(),
             Err(FsSafeError::NotFound { .. }) => {}
             Err(err) => return Err(SecurityError::from(err)),
         }
+    }
+    let current_ws_canon = canonicalize(&anchor.canon_ws).map_err(|io_err| {
+        SecurityError::PathViolation(format!(
+            "workspace root `{}` can no longer be resolved: {io_err}",
+            anchor.canon_ws.display()
+        ))
+    })?;
+    if current_ws_canon != anchor.canon_ws {
+        return Err(SecurityError::PathViolation(format!(
+            "workspace root `{}` moved concurrently to `{}`",
+            anchor.canon_ws.display(),
+            current_ws_canon.display()
+        )));
     }
     // Push ONLY the single depth-1 `.oms` component so Windows `\\?\` verbatim paths stay valid.
     let expected_oms = anchor.canon_ws.join(&anchor.oms_component);
@@ -854,12 +836,11 @@ pub(crate) fn verify_cross_handle_db_digest(
     Ok(())
 }
 
-fn is_shared_dir(dir: &Path) -> bool {
-    let resolved = canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    resolved
+pub(crate) fn is_shared_canonical_dir(canon_dir: &Path) -> bool {
+    canon_dir
         .to_str()
         .is_some_and(|text| SHARED_DIRS.contains(&text))
-        || home_dir().is_some_and(|home| canonicalize(&home).unwrap_or(home) == resolved)
+        || home_dir().is_some_and(|home| canonicalize(&home).unwrap_or(home) == canon_dir)
 }
 
 #[cfg(unix)]

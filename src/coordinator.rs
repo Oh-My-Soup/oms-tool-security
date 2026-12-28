@@ -20,7 +20,9 @@ use oms_sdk::{CancelSignal, Clock, SystemClock};
 
 pub use self::scanner::{StaticScanLimits, StaticScanOutput};
 use self::{
-    execution::{ActiveOperation, ScanExecutionContext, execute_scan_operation},
+    execution::{
+        ActiveOperation, ScanExecutionContext, TerminalErrorStore, execute_scan_operation,
+    },
     scanner::{
         compute_confined_tree_digest, normalize_scope_paths, run_confined_static_scan_async,
     },
@@ -195,6 +197,7 @@ pub struct SecurityCoordinator {
     config: SecurityCoordinatorConfig,
     store: Mutex<Option<Arc<FindingStore>>>,
     active_ops: Arc<Mutex<BTreeMap<String, ActiveOperation>>>,
+    terminal_errors: Arc<Mutex<TerminalErrorStore>>,
     next_seq: AtomicU64,
 }
 
@@ -215,6 +218,7 @@ impl SecurityCoordinator {
             config,
             store: Mutex::new(None),
             active_ops: Arc::new(Mutex::new(BTreeMap::new())),
+            terminal_errors: Arc::new(Mutex::new(TerminalErrorStore::default())),
             next_seq: AtomicU64::new(1),
         }
     }
@@ -225,6 +229,7 @@ impl SecurityCoordinator {
             config,
             store: Mutex::new(Some(store)),
             active_ops: Arc::new(Mutex::new(BTreeMap::new())),
+            terminal_errors: Arc::new(Mutex::new(TerminalErrorStore::default())),
             next_seq: AtomicU64::new(1),
         }
     }
@@ -370,6 +375,7 @@ impl SecurityCoordinator {
             scrubber: self.config.scrubber.clone(),
             clock: Arc::clone(&self.config.clock),
             active_ops: Arc::clone(&self.active_ops),
+            terminal_errors: Arc::clone(&self.terminal_errors),
             write_meter: write_meter.clone(),
         };
         let initial_task = initial_snapshot.clone();
@@ -398,25 +404,12 @@ impl SecurityCoordinator {
                 failed.error = Some(format!(
                     "active security operations exceed maximum {MAX_ACTIVE_OPERATIONS}"
                 ));
-                drop(store.upsert_operation_metered(&failed, write_meter.as_deref()));
+                store.upsert_operation_metered(&failed, write_meter.as_deref())?;
                 return Err(SecurityError::LimitExceeded(format!(
                     "active security operations exceed maximum {MAX_ACTIVE_OPERATIONS}"
                 )));
             }
-            let bg_fallback = initial_snapshot.clone();
-            let bg_clock = Arc::clone(&self.config.clock);
-            let handle = tokio::spawn(async move {
-                match task_future.await {
-                    Ok(snap) => snap,
-                    Err(err) => {
-                        let mut failed = bg_fallback;
-                        failed.state = SecurityOperationState::Failed;
-                        failed.updated_at = format_utc_iso8601(bg_clock.now_unix_ms());
-                        failed.error = Some(err.to_string());
-                        failed
-                    }
-                }
-            });
+            let handle = tokio::spawn(task_future);
             ops.insert(
                 op_id,
                 ActiveOperation {
@@ -474,11 +467,19 @@ impl SecurityCoordinator {
         operation_id: &str,
         allow_persist_recovery: bool,
     ) -> Result<Option<SecurityOperationSnapshot>, SecurityError> {
+        if let Some(recorded_err) = self.recorded_terminal_error(operation_id) {
+            return Err(recorded_err);
+        }
         {
             let ops = self.lock_ops();
             if let Some(active) = ops.get(operation_id) {
                 return Ok(Some(active.snapshot.clone()));
             }
+        }
+        // Re-check after releasing `active_ops` so an operation that recorded a terminal
+        // persistence error and pruned concurrently can never fall through to stale recovery.
+        if let Some(recorded_err) = self.recorded_terminal_error(operation_id) {
+            return Err(recorded_err);
         }
         let store = if allow_persist_recovery {
             self.store()?
@@ -514,21 +515,27 @@ impl SecurityCoordinator {
         operation_id: &str,
         meter: Option<&WriteByteMeter>,
     ) -> Result<bool, SecurityError> {
-        let mut ops = self.lock_ops();
-        let Some(active) = ops.get_mut(operation_id) else {
-            return Ok(false);
+        let candidate_snapshot = {
+            let ops = self.lock_ops();
+            let Some(active) = ops.get(operation_id) else {
+                return Ok(false);
+            };
+            if active.snapshot.state.is_terminal() {
+                return Ok(false);
+            }
+            let _prev = active.cancel_tx.send_replace(true);
+            let mut next = active.snapshot.clone();
+            next.state = SecurityOperationState::Cancelled;
+            next.updated_at = format_utc_iso8601(self.config.clock.now_unix_ms());
+            next.error = Some("security scan cancelled by caller".to_owned());
+            next
         };
-        if active.snapshot.state.is_terminal() {
-            return Ok(false);
-        }
-        let _prev = active.cancel_tx.send_replace(true);
-        active.snapshot.state = SecurityOperationState::Cancelled;
-        active.snapshot.updated_at = format_utc_iso8601(self.config.clock.now_unix_ms());
-        active.snapshot.error = Some("security scan cancelled by caller".to_owned());
-        let snapshot = active.snapshot.clone();
-        drop(ops);
         let store = self.store_metered(meter)?;
-        store.upsert_operation_metered(&snapshot, meter)?;
+        store.upsert_operation_metered(&candidate_snapshot, meter)?;
+        let mut ops = self.lock_ops();
+        if let Some(active) = ops.get_mut(operation_id) {
+            active.snapshot = candidate_snapshot;
+        }
         Ok(true)
     }
 
@@ -539,23 +546,22 @@ impl SecurityCoordinator {
     ) -> Result<SecurityOperationSnapshot, SecurityError> {
         let handle = {
             let mut ops = self.lock_ops();
-            let Some(active) = ops.get_mut(operation_id) else {
-                drop(ops);
-                return self.status(operation_id)?.ok_or_else(|| {
-                    SecurityError::NotFound(format!("unknown security operation `{operation_id}`"))
-                });
-            };
-            active.handle.take()
+            ops.get_mut(operation_id)
+                .and_then(|active| active.handle.take())
         };
 
         if let Some(join) = handle {
-            let snapshot = join.await.map_err(|err| {
+            let outcome = join.await.map_err(|err| {
                 self.lock_ops().remove(operation_id);
                 SecurityError::Store(format!(
                     "scan task join failure for `{operation_id}`: {err}"
                 ))
             })?;
-            return Ok(snapshot);
+            return outcome;
+        }
+
+        if let Some(recorded_err) = self.recorded_terminal_error(operation_id) {
+            return Err(recorded_err);
         }
 
         self.status(operation_id)?.ok_or_else(|| {
@@ -733,6 +739,13 @@ impl SecurityCoordinator {
         self.active_ops
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn recorded_terminal_error(&self, operation_id: &str) -> Option<SecurityError> {
+        self.terminal_errors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(operation_id)
     }
 }
 
