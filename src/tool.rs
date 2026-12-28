@@ -4,6 +4,7 @@
 //! enforcement (`CS-34`, `R13`, `R19`, `B5`).
 
 mod grants;
+mod handlers;
 mod input;
 
 use std::{fmt, path::PathBuf, sync::Arc};
@@ -17,29 +18,22 @@ use oms_contracts::{
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
 use self::grants::{
-    default_cloud_origin, fencing_epochs_from_invocation, has_deny_all_network_grant,
-    has_fs_read_grant, has_fs_write_grant, has_secret_use_grant, parse_lookback_arg,
-    require_non_empty, security_scan_input_schema, target_request_from_input, write_confined_sarif,
+    default_cloud_origin, has_deny_all_network_grant, has_fs_read_grant, has_fs_write_grant,
+    has_secret_use_grant, security_scan_input_schema,
 };
 pub use self::input::{
     SecurityScanAction, SecurityScanInput, ToolLookbackArg, ToolValidationEvidenceArg,
 };
 use crate::{
-    cloud::{CloudSecurityClient, DEFAULT_CLOUD_SECRET_HANDLE, StartCloudScanRequest},
-    coordinator::{
-        MAX_KNOWLEDGE_BASE_FILE_BYTES, SecurityCoordinator, SecurityCoordinatorConfig,
-        SecurityPreflightRequest, SecurityStartRequest, ValidationEvidenceInput,
-    },
+    cloud::{CloudSecurityClient, DEFAULT_CLOUD_SECRET_HANDLE},
+    coordinator::{MAX_KNOWLEDGE_BASE_FILE_BYTES, SecurityCoordinator, SecurityCoordinatorConfig},
     error::SecurityError,
-    store::FindingFilter,
-    types::{
-        DEFAULT_MAX_SARIF_JSON_BYTES, SECURITY_SCAN_TOOL_ID, SecurityDispositionStatus,
-        SecuritySeverityLevel, SecurityValidationStatus, WORKSPACE_ROOT_HANDLE,
-    },
+    types::{DEFAULT_MAX_SARIF_JSON_BYTES, SECURITY_SCAN_TOOL_ID, WORKSPACE_ROOT_HANDLE},
 };
 
-/// Default `max_write_bytes` declared for workspace SARIF/store writes (`16 MiB`).
-const DEFAULT_MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024;
+/// Default `max_write_bytes` declared and enforced for workspace SQLite/store mutating actions
+/// (`16 MiB`, covering SQLite database, WAL/SHM sidecars, findings, and reports).
+pub const DEFAULT_MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Configuration for [`SecurityScanTool`].
 #[derive(Clone)]
@@ -130,7 +124,7 @@ impl SecurityScanTool {
         &self.coordinator
     }
 
-    fn cloud_origin(&self) -> String {
+    pub(super) fn cloud_origin(&self) -> String {
         self.cloud_client
             .as_ref()
             .map_or_else(default_cloud_origin, |client| client.origin().to_owned())
@@ -144,14 +138,14 @@ impl SecurityScanTool {
         }
     }
 
-    fn cloud_secret_handle(&self) -> Option<SecretHandleId> {
+    pub(super) fn cloud_secret_handle(&self) -> Option<SecretHandleId> {
         self.cloud_client
             .as_ref()
             .map(|client| client.secret_handle().clone())
             .or_else(|| SecretHandleId::new(DEFAULT_CLOUD_SECRET_HANDLE).ok())
     }
 
-    fn required_read_bytes_for(
+    pub(super) fn required_read_bytes_for(
         &self,
         action: SecurityScanAction,
         has_knowledge_bases: bool,
@@ -171,6 +165,26 @@ impl SecurityScanTool {
                 }
             }
             _ => 1,
+        }
+    }
+
+    /// Exact `FsWrite.max_write_bytes` budget required for `action`, or `None` for read-only
+    /// actions. Used identically by both `invocation_capabilities` and `verify_grants` so narrow
+    /// write grants always fail closed.
+    pub(super) const fn required_write_bytes_for(
+        action: SecurityScanAction,
+        writes_output_file: bool,
+    ) -> Option<u64> {
+        match action {
+            SecurityScanAction::Preflight
+            | SecurityScanAction::Start
+            | SecurityScanAction::Cancel
+            | SecurityScanAction::Validate
+            | SecurityScanAction::CloudPull => Some(DEFAULT_MAX_WRITE_BYTES),
+            SecurityScanAction::ExportSarif if writes_output_file => {
+                Some(DEFAULT_MAX_SARIF_JSON_BYTES as u64)
+            }
+            _ => None,
         }
     }
 
@@ -195,14 +209,7 @@ impl SecurityScanTool {
                     | SecurityScanAction::Compare
                     | SecurityScanAction::ExportSarif
             );
-        let needs_fs_write = matches!(
-            action,
-            SecurityScanAction::Preflight
-                | SecurityScanAction::Start
-                | SecurityScanAction::Cancel
-                | SecurityScanAction::Validate
-                | SecurityScanAction::CloudPull
-        ) || (action == SecurityScanAction::ExportSarif && writes_output_file);
+        let required_write_bytes = Self::required_write_bytes_for(action, writes_output_file);
         let needs_cloud = matches!(
             action,
             SecurityScanAction::CloudScans
@@ -225,11 +232,11 @@ impl SecurityScanTool {
                     },
                 });
             }
-            if needs_fs_write {
+            if let Some(write_bytes) = required_write_bytes {
                 caps.push(CapabilitySpec::FsWrite {
                     root_handle: handle,
                     subpath: None,
-                    max_write_bytes: Some(DEFAULT_MAX_WRITE_BYTES),
+                    max_write_bytes: Some(write_bytes),
                 });
             }
         }
@@ -279,14 +286,7 @@ impl SecurityScanTool {
                     | SecurityScanAction::Compare
                     | SecurityScanAction::ExportSarif
             );
-        let needs_fs_write = matches!(
-            action,
-            SecurityScanAction::Preflight
-                | SecurityScanAction::Start
-                | SecurityScanAction::Cancel
-                | SecurityScanAction::Validate
-                | SecurityScanAction::CloudPull
-        ) || (action == SecurityScanAction::ExportSarif && writes_output_file);
+        let required_write_bytes = Self::required_write_bytes_for(action, writes_output_file);
         let needs_cloud = matches!(
             action,
             SecurityScanAction::CloudScans
@@ -316,12 +316,14 @@ impl SecurityScanTool {
             )));
         }
 
-        if needs_fs_write && !has_fs_write_grant(granted, &self.workspace_root_handle, 1) {
-            return Err(SdkError::CapabilityDenied(format!(
-                "security_scan action `{}` requires FsWrite grant on `{}`",
-                action.as_str(),
-                self.workspace_root_handle
-            )));
+        if let Some(write_bytes) = required_write_bytes {
+            if !has_fs_write_grant(granted, &self.workspace_root_handle, write_bytes) {
+                return Err(SdkError::CapabilityDenied(format!(
+                    "security_scan action `{}` requires FsWrite grant on `{}` (max_write_bytes >= {write_bytes})",
+                    action.as_str(),
+                    self.workspace_root_handle
+                )));
+            }
         }
 
         if needs_cloud {
@@ -338,9 +340,10 @@ impl SecurityScanTool {
                     "cloud secret handle is not configured".to_owned(),
                 ));
             };
-            if !has_secret_use_grant(granted, &expected_secret, &expected_origin) {
+            if !has_secret_use_grant(granted, &expected_secret, &expected_origin, action.as_str()) {
                 return Err(SdkError::CapabilityDenied(format!(
-                    "security_scan action `{}` requires SecretUse grant for `{expected_secret}` targeting `{expected_origin}`",
+                    "security_scan action `{}` requires SecretUse grant for `{expected_secret}` targeting `{expected_origin}` with operation `{}`",
+                    action.as_str(),
                     action.as_str()
                 )));
             }
@@ -349,457 +352,13 @@ impl SecurityScanTool {
         Ok(())
     }
 
-    fn require_cloud_client(&self) -> Result<&Arc<CloudSecurityClient>, SecurityError> {
+    pub(super) fn require_cloud_client(&self) -> Result<&Arc<CloudSecurityClient>, SecurityError> {
         self.cloud_client.as_ref().ok_or_else(|| {
             SecurityError::CapabilityDenied(
                 "cloud security actions require a configured pinning-capable CloudSecurityClient"
                     .to_owned(),
             )
         })
-    }
-
-    async fn dispatch(
-        &self,
-        input: SecurityScanInput,
-        invocation: &ToolInvocation,
-        ctx: &ToolExecutionContext,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        match input.action {
-            SecurityScanAction::Preflight => self.handle_preflight(&input),
-            SecurityScanAction::Start => self.handle_start(&input, invocation, ctx).await,
-            SecurityScanAction::Status => self.handle_status(&input),
-            SecurityScanAction::Cancel => self.handle_cancel(&input),
-            SecurityScanAction::Validate => self.handle_validate(input),
-            SecurityScanAction::List => self.handle_list(&input),
-            SecurityScanAction::Compare => self.handle_compare(&input),
-            SecurityScanAction::ExportSarif => self.handle_export_sarif(&input, invocation),
-            SecurityScanAction::CloudScans => self.handle_cloud_scans(invocation).await,
-            SecurityScanAction::CloudStart => self.handle_cloud_start(input, invocation).await,
-            SecurityScanAction::CloudStatus => self.handle_cloud_status(&input, invocation).await,
-            SecurityScanAction::CloudPull => self.handle_cloud_pull(&input, invocation).await,
-        }
-    }
-
-    fn handle_preflight(
-        &self,
-        input: &SecurityScanInput,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let target_req = target_request_from_input(input)?;
-        let plan = self.coordinator.preflight(&SecurityPreflightRequest {
-            target: target_req,
-            knowledge_base_paths: input.knowledge_base_paths.clone().unwrap_or_default(),
-            model: None,
-        })?;
-        let text = format!(
-            "Security plan {} is ready. Fingerprint: {}. Start it with action=start and plan_id={}.",
-            plan.id, plan.fingerprint, plan.id
-        );
-        Ok((
-            text,
-            serde_json::json!({ "action": "preflight", "plan": plan }),
-        ))
-    }
-
-    async fn handle_start(
-        &self,
-        input: &SecurityScanInput,
-        invocation: &ToolInvocation,
-        ctx: &ToolExecutionContext,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let plan_id = require_non_empty(input.plan_id.as_deref(), "plan_id")?;
-        if let Some(plan) = self.coordinator.store()?.get_plan(plan_id)? {
-            if !plan.knowledge_bases.is_empty() {
-                let kb_req = self.required_read_bytes_for(SecurityScanAction::Start, true);
-                if !has_fs_read_grant(
-                    &invocation.granted_capabilities,
-                    &self.workspace_root_handle,
-                    true,
-                    kb_req,
-                ) {
-                    return Err(SecurityError::CapabilityDenied(format!(
-                        "security_scan start for plan `{plan_id}` with knowledge_bases requires FsRead max_read_bytes >= {kb_req}"
-                    )));
-                }
-            }
-        }
-        let req = SecurityStartRequest {
-            plan_id: plan_id.to_owned(),
-            background: input.background.unwrap_or(false),
-        };
-        let snapshot = self.coordinator.start(&req, ctx.cancel.clone()).await?;
-        let text = format!(
-            "Security scan {} ({}): {} ({} finding(s)).",
-            snapshot.scan_id,
-            snapshot.operation_id,
-            snapshot.state.as_str(),
-            snapshot.finding_count
-        );
-        Ok((
-            text,
-            serde_json::json!({ "action": "start", "operation": snapshot }),
-        ))
-    }
-
-    fn handle_status(
-        &self,
-        input: &SecurityScanInput,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let op_id = require_non_empty(input.operation_id.as_deref(), "operation_id")?;
-        let snapshot = self.coordinator.status(op_id)?.ok_or_else(|| {
-            SecurityError::NotFound(format!("unknown security operation `{op_id}`"))
-        })?;
-        let text = format!(
-            "Security scan {}: {}; {} finding(s).",
-            snapshot.scan_id,
-            snapshot.state.as_str(),
-            snapshot.finding_count
-        );
-        Ok((
-            text,
-            serde_json::json!({ "action": "status", "operation": snapshot }),
-        ))
-    }
-
-    fn handle_cancel(
-        &self,
-        input: &SecurityScanInput,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let op_id = require_non_empty(input.operation_id.as_deref(), "operation_id")?;
-        let cancelled = self.coordinator.cancel(op_id)?;
-        let operation = self.coordinator.status(op_id)?;
-        let text = if cancelled {
-            format!("Cancellation requested for {op_id}.")
-        } else {
-            format!("No running operation {op_id}.")
-        };
-        Ok((
-            text,
-            serde_json::json!({
-                "action": "cancel",
-                "cancelled": cancelled,
-                "operation": operation,
-            }),
-        ))
-    }
-
-    fn handle_validate(
-        &self,
-        input: SecurityScanInput,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let scan_id = require_non_empty(input.scan_id.as_deref(), "scan_id")?;
-        let finding_id = require_non_empty(input.finding_id.as_deref(), "finding_id")?;
-        let status_raw =
-            require_non_empty(input.validation_status.as_deref(), "validation_status")?;
-        let status = SecurityValidationStatus::parse(status_raw)?;
-        let summary = require_non_empty(input.validation_summary.as_deref(), "validation_summary")?;
-        let evidence: Vec<ValidationEvidenceInput> = input
-            .validation_evidence
-            .unwrap_or_default()
-            .into_iter()
-            .map(|item| ValidationEvidenceInput {
-                label: item.label,
-                explanation: item.explanation,
-            })
-            .collect();
-        let updated = self
-            .coordinator
-            .validate_finding(scan_id, finding_id, status, summary, &evidence)?;
-        let text = format!(
-            "Finding {} validation is now {}.",
-            updated.id,
-            updated.validation.status.as_str()
-        );
-        Ok((
-            text,
-            serde_json::json!({ "action": "validate", "finding": updated }),
-        ))
-    }
-
-    fn handle_list(
-        &self,
-        input: &SecurityScanInput,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        if let Some(scan_id) = input
-            .scan_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|val| !val.is_empty())
-        {
-            let filter = FindingFilter {
-                severity: input
-                    .severity
-                    .as_deref()
-                    .map(SecuritySeverityLevel::parse)
-                    .transpose()?,
-                validation_status: input
-                    .validation_status
-                    .as_deref()
-                    .map(SecurityValidationStatus::parse)
-                    .transpose()?,
-                disposition_status: input
-                    .disposition_status
-                    .as_deref()
-                    .map(SecurityDispositionStatus::parse)
-                    .transpose()?,
-                limit: input.limit,
-            };
-            let findings = self.coordinator.list_findings(scan_id, &filter)?;
-            let text = format!("Listed {} finding(s) for scan {scan_id}.", findings.len());
-            Ok((
-                text,
-                serde_json::json!({ "action": "list", "scan_id": scan_id, "findings": findings }),
-            ))
-        } else {
-            let scans = self.coordinator.list_scans(input.limit)?;
-            let text = format!("Listed {} security scan(s).", scans.len());
-            Ok((
-                text,
-                serde_json::json!({ "action": "list", "scans": scans }),
-            ))
-        }
-    }
-
-    fn handle_compare(
-        &self,
-        input: &SecurityScanInput,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let before_id = require_non_empty(input.before_scan_id.as_deref(), "before_scan_id")?;
-        let after_id = require_non_empty(input.after_scan_id.as_deref(), "after_scan_id")?;
-        let mode = input.compare_mode.as_deref().map_or("lineage", str::trim);
-        match mode {
-            "lineage" => {
-                let report = self.coordinator.compare_lineage(before_id, after_id)?;
-                let text = format!(
-                    "Compared {before_id} -> {after_id}: {} unchanged, {} new, {} resolved.",
-                    report.unchanged, report.introduced, report.resolved
-                );
-                Ok((
-                    text,
-                    serde_json::json!({
-                        "action": "compare",
-                        "mode": "lineage",
-                        "comparison": report,
-                    }),
-                ))
-            }
-            "differential" => {
-                let report = self.coordinator.compare_producers(before_id, after_id)?;
-                let text = format!(
-                    "Differential {before_id} vs {after_id}: {} matched (recall {:.2}, precision {:.2}, jaccard {:.2}).",
-                    report.matched_finding_count,
-                    report.recall_against_reference,
-                    report.precision_against_reference,
-                    report.jaccard_overlap
-                );
-                Ok((
-                    text,
-                    serde_json::json!({
-                        "action": "compare",
-                        "mode": "differential",
-                        "differential": report,
-                    }),
-                ))
-            }
-            other => Err(SecurityError::InvalidArgument(format!(
-                "unsupported compare_mode `{other}` (expected `lineage` or `differential`)"
-            ))),
-        }
-    }
-
-    fn handle_export_sarif(
-        &self,
-        input: &SecurityScanInput,
-        invocation: &ToolInvocation,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let scan_id = require_non_empty(input.scan_id.as_deref(), "scan_id")?;
-        let sarif_json = self.coordinator.export_sarif(scan_id)?;
-        if sarif_json.len() > DEFAULT_MAX_SARIF_JSON_BYTES {
-            return Err(SecurityError::LimitExceeded(format!(
-                "exported SARIF length {} exceeds limit {DEFAULT_MAX_SARIF_JSON_BYTES}",
-                sarif_json.len()
-            )));
-        }
-        let written_path = if let Some(raw_out) = input
-            .output_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|val| !val.is_empty())
-        {
-            let byte_len = u64::try_from(sarif_json.len()).unwrap_or(u64::MAX);
-            if !has_fs_write_grant(
-                &invocation.granted_capabilities,
-                &self.workspace_root_handle,
-                byte_len,
-            ) {
-                return Err(SecurityError::CapabilityDenied(format!(
-                    "FsWrite grant on `{}` does not permit writing {byte_len} SARIF bytes",
-                    self.workspace_root_handle
-                )));
-            }
-            let rel = write_confined_sarif(
-                &self.coordinator.config().workspace_root,
-                raw_out,
-                sarif_json.as_bytes(),
-            )?;
-            Some(rel)
-        } else {
-            None
-        };
-
-        let text = match &written_path {
-            Some(rel) => format!(
-                "Exported redacted SARIF 2.1.0 for scan {scan_id} to `{rel}` ({} bytes).",
-                sarif_json.len()
-            ),
-            None => format!(
-                "Exported redacted SARIF 2.1.0 for scan {scan_id} ({} bytes).",
-                sarif_json.len()
-            ),
-        };
-        Ok((
-            text,
-            serde_json::json!({
-                "action": "export_sarif",
-                "scan_id": scan_id,
-                "output_path": written_path,
-                "sarif": sarif_json,
-            }),
-        ))
-    }
-
-    async fn handle_cloud_scans(
-        &self,
-        invocation: &ToolInvocation,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let client = self.require_cloud_client()?;
-        let configs = client
-            .list_all_configurations(fencing_epochs_from_invocation(invocation))
-            .await?;
-        let text = if configs.is_empty() {
-            "No Codex Security cloud scan configurations are available.".to_owned()
-        } else {
-            configs
-                .iter()
-                .map(|item| {
-                    format!(
-                        "{} {} repo={} environment={} {}",
-                        item.id,
-                        item.current_step.as_deref().unwrap_or("unknown"),
-                        item.repository_id,
-                        item.environment_id,
-                        item.repository_url
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        Ok((
-            text,
-            serde_json::json!({ "action": "cloud_scans", "cloud_configurations": configs }),
-        ))
-    }
-
-    async fn handle_cloud_start(
-        &self,
-        input: SecurityScanInput,
-        invocation: &ToolInvocation,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let client = self.require_cloud_client()?;
-        let repository_id = require_non_empty(input.repository_id.as_deref(), "repository_id")?;
-        let repository_url = require_non_empty(input.repository_url.as_deref(), "repository_url")?;
-        let environment_id = require_non_empty(input.environment_id.as_deref(), "environment_id")?;
-        let lookback = parse_lookback_arg(input.lookback_days.as_ref())?;
-        let started = client
-            .start_scan(
-                &StartCloudScanRequest {
-                    repository_id: repository_id.to_owned(),
-                    repository_url: repository_url.to_owned(),
-                    environment_id: environment_id.to_owned(),
-                    lookback,
-                    maintainer_attack_concerns: input.maintainer_attack_concerns,
-                    maintainer_focus_areas: input.maintainer_focus_areas,
-                    maintainer_additional_context: input.maintainer_additional_context,
-                },
-                fencing_epochs_from_invocation(invocation),
-            )
-            .await?;
-        let text = format!(
-            "Codex Security cloud scan {} started for {}.",
-            started.id, started.repository_url
-        );
-        Ok((
-            text,
-            serde_json::json!({ "action": "cloud_start", "cloud_scan": started }),
-        ))
-    }
-
-    async fn handle_cloud_status(
-        &self,
-        input: &SecurityScanInput,
-        invocation: &ToolInvocation,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let client = self.require_cloud_client()?;
-        let config_id = require_non_empty(
-            input.cloud_configuration_id.as_deref(),
-            "cloud_configuration_id",
-        )?;
-        let stats = client
-            .get_stats(config_id, fencing_epochs_from_invocation(invocation))
-            .await?;
-        let text = format!(
-            "Codex Security cloud scan {}: {}; {} finished commit(s), {} pending.",
-            stats.configuration_id,
-            stats.current_step.as_deref().unwrap_or("unknown"),
-            stats.finished_commits,
-            stats.pending_commits
-        );
-        Ok((
-            text,
-            serde_json::json!({ "action": "cloud_status", "cloud_stats": stats }),
-        ))
-    }
-
-    async fn handle_cloud_pull(
-        &self,
-        input: &SecurityScanInput,
-        invocation: &ToolInvocation,
-    ) -> Result<(String, serde_json::Value), SecurityError> {
-        let client = self.require_cloud_client()?;
-        let config_id = require_non_empty(
-            input.cloud_configuration_id.as_deref(),
-            "cloud_configuration_id",
-        )?;
-        let store = self.coordinator.store()?;
-        let repo_root = self
-            .coordinator
-            .config()
-            .workspace_root
-            .to_string_lossy()
-            .into_owned();
-        let bundle = client
-            .pull_results(
-                config_id,
-                &repo_root,
-                input.expected_repo_url.as_deref(),
-                store.as_ref(),
-                fencing_epochs_from_invocation(invocation),
-            )
-            .await?;
-        let text = format!(
-            "Imported {} Codex Security cloud finding(s) as security scan {}.",
-            bundle.findings.len(),
-            bundle.scan.id
-        );
-        Ok((
-            text,
-            serde_json::json!({
-                "action": "cloud_pull",
-                "imported_scan": {
-                    "id": bundle.scan.id,
-                    "finding_count": bundle.findings.len(),
-                },
-            }),
-        ))
     }
 }
 
@@ -865,14 +424,7 @@ impl Tool for SecurityScanTool {
             .output_path
             .as_deref()
             .is_some_and(|val| !val.trim().is_empty());
-        let mutating = matches!(
-            parsed.action,
-            SecurityScanAction::Preflight
-                | SecurityScanAction::Start
-                | SecurityScanAction::Cancel
-                | SecurityScanAction::Validate
-                | SecurityScanAction::CloudPull
-        ) || (parsed.action == SecurityScanAction::ExportSarif && writes_output);
+        let mutating = Self::required_write_bytes_for(parsed.action, writes_output).is_some();
 
         if mutating {
             Some(ConflictFootprint {

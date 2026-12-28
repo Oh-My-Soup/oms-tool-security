@@ -14,9 +14,10 @@ use serde::{Deserialize, Serialize};
 use crate::{
     error::SecurityError,
     types::{
-        SecurityConfidenceLevel, SecurityCoverage, SecurityDispositionStatus, SecurityFinding,
-        SecurityLocation, SecurityProducer, SecurityScanBundle, SecurityScanMetrics,
-        SecurityScanStatus, SecuritySeverityLevel, SecurityValidationStatus,
+        SecurityConfidenceLevel, SecurityCoverage, SecurityCoverageCompleteness,
+        SecurityDispositionStatus, SecurityFinding, SecurityLocation, SecurityProducer,
+        SecurityScanBundle, SecurityScanMetrics, SecurityScanStatus, SecuritySeverityLevel,
+        SecurityValidationStatus,
     },
 };
 
@@ -293,6 +294,12 @@ impl FindingComparison {
                 "lineage comparison requires a completed after-scan; `{}` has status `{}`",
                 after.scan.id,
                 after.scan.status.as_str()
+            )));
+        }
+        if after.scan.coverage.completeness == SecurityCoverageCompleteness::Partial {
+            return Err(SecurityError::InvalidArgument(format!(
+                "lineage comparison requires non-partial coverage; `{}` has partial coverage",
+                after.scan.id
             )));
         }
 

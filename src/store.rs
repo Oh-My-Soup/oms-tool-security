@@ -13,20 +13,27 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use self::sqlite_open::SqliteConfinementGuard;
 use crate::{
     comparison::{DifferentialReport, FindingComparison, FindingComparisonReport},
     error::SecurityError,
     types::{
         DEFAULT_LIST_LIMIT, DEFAULT_MAX_FINDINGS_PER_SCAN, HARD_MAX_LIST_LIMIT,
-        MAX_EVIDENCE_PER_FINDING, SecurityDisposition, SecurityDispositionStatus, SecurityEvidence,
-        SecurityFinding, SecurityOperationSnapshot, SecurityOperationState, SecurityScan,
-        SecurityScanBundle, SecurityScanPlan, SecurityScanSummary, SecuritySeverityLevel,
-        SecurityValidation, SecurityValidationStatus, validate_prefixed_id,
+        MAX_EVIDENCE_PER_FINDING, MAX_LOCATIONS_PER_OCCURRENCE, SecurityDisposition,
+        SecurityDispositionStatus, SecurityEvidence, SecurityFinding, SecurityOperationSnapshot,
+        SecurityOperationState, SecurityScan, SecurityScanBundle, SecurityScanPlan,
+        SecurityScanSummary, SecuritySeverityLevel, SecurityValidation, SecurityValidationStatus,
+        validate_prefixed_id,
     },
 };
 
 /// Default workspace-relative SQLite store location when no custom path is provided.
 pub const DEFAULT_STORE_RELATIVE_PATH: &str = ".oms/security/findings.sqlite";
+
+/// Maximum serialized payload bytes accepted in a single [`FindingStore`] write transaction
+/// (`8 MiB`), keeping total SQLite + WAL/index disk writes safely inside the `16 MiB` `FsWrite`
+/// capability budget (`CS-37`).
+pub const MAX_STORE_WRITE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Optional query filters applied by [`FindingStore::list_findings`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,6 +51,7 @@ pub struct FindingFilter {
 pub struct FindingStore {
     conn: Mutex<Connection>,
     db_path: PathBuf,
+    confinement: SqliteConfinementGuard,
 }
 
 impl fmt::Debug for FindingStore {
@@ -67,11 +75,14 @@ impl FindingStore {
             Some(rel) => workspace_root.join(rel),
             None => workspace_root.join(DEFAULT_STORE_RELATIVE_PATH),
         };
-        let (conn, resolved_path) = sqlite_open::open_sqlite_wal(&candidate, Some(workspace_root))?;
+        let (conn, resolved_path, confinement) =
+            sqlite_open::open_sqlite_wal(&candidate, Some(workspace_root))?;
         schema::migrate_schema(&conn)?;
+        confinement.verify_live(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path: resolved_path,
+            confinement,
         })
     }
 
@@ -81,11 +92,13 @@ impl FindingStore {
     /// `/var -> /private/var` work seamlessly) while rejecting symlinked database files and
     /// `-wal`/`-shm`/`-journal` sidecars with `SQLITE_OPEN_NOFOLLOW`.
     pub fn open_at_path(db_path: &Path) -> Result<Self, SecurityError> {
-        let (conn, resolved_path) = sqlite_open::open_sqlite_wal(db_path, None)?;
+        let (conn, resolved_path, confinement) = sqlite_open::open_sqlite_wal(db_path, None)?;
         schema::migrate_schema(&conn)?;
+        confinement.verify_live(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             db_path: resolved_path,
+            confinement,
         })
     }
 
@@ -106,7 +119,9 @@ impl FindingStore {
         validate_prefixed_id(&plan.id, "secplan_")?;
         let plan_json = serde_json::to_string(plan)
             .map_err(|err| SecurityError::Store(format!("failed serializing plan: {err}")))?;
+        check_write_budget(plan_json.len(), "plan")?;
         let conn = self.lock_conn();
+        self.confinement.verify_live(&conn)?;
         conn.execute(
             "INSERT INTO security_plans (id, project_key, fingerprint, created_at, plan_json)
              VALUES (?1, ?2, ?3, ?4, ?5)
@@ -158,6 +173,10 @@ impl FindingStore {
         })?;
 
         let mut serialized_findings = Vec::with_capacity(bundle.findings.len());
+        let mut total_payload_bytes = scan_json
+            .len()
+            .saturating_add(bundle.report.as_ref().map_or(0, String::len));
+        check_write_budget(total_payload_bytes, "scan bundle")?;
         for finding in &bundle.findings {
             let finding_json = serde_json::to_string(finding).map_err(|err| {
                 SecurityError::Store(format!(
@@ -165,10 +184,13 @@ impl FindingStore {
                     finding.id
                 ))
             })?;
+            total_payload_bytes = total_payload_bytes.saturating_add(finding_json.len());
+            check_write_budget(total_payload_bytes, "scan bundle")?;
             serialized_findings.push((finding, finding_json));
         }
 
         let mut conn = self.lock_conn();
+        self.confinement.verify_live(&conn)?;
         let tx = conn.transaction()?;
         tx.execute(
             "INSERT INTO security_scans
@@ -408,6 +430,7 @@ impl FindingStore {
         validate_prefixed_id(finding_id, "secf_")?;
 
         let mut conn = self.lock_conn();
+        self.confinement.verify_live(&conn)?;
         let tx = conn.transaction()?;
         let raw: Option<String> = tx
             .query_row(
@@ -465,6 +488,7 @@ impl FindingStore {
         let updated_json = serde_json::to_string(&finding).map_err(|err| {
             SecurityError::Store(format!("failed serializing updated finding: {err}"))
         })?;
+        check_write_budget(updated_json.len(), "finding validation")?;
         tx.execute(
             "UPDATE security_findings
              SET validation_status = ?1, finding_json = ?2
@@ -491,6 +515,7 @@ impl FindingStore {
         validate_prefixed_id(finding_id, "secf_")?;
 
         let mut conn = self.lock_conn();
+        self.confinement.verify_live(&conn)?;
         let tx = conn.transaction()?;
         let raw: Option<String> = tx
             .query_row(
@@ -513,6 +538,7 @@ impl FindingStore {
         let updated_json = serde_json::to_string(&finding).map_err(|err| {
             SecurityError::Store(format!("failed serializing updated finding: {err}"))
         })?;
+        check_write_budget(updated_json.len(), "finding disposition")?;
         tx.execute(
             "UPDATE security_findings
              SET disposition_status = ?1, finding_json = ?2
@@ -534,8 +560,16 @@ impl FindingStore {
         snapshot: &SecurityOperationSnapshot,
     ) -> Result<(), SecurityError> {
         validate_prefixed_id(&snapshot.operation_id, "secop_")?;
+        let approx_bytes = snapshot
+            .operation_id
+            .len()
+            .saturating_add(snapshot.plan_id.len())
+            .saturating_add(snapshot.scan_id.len())
+            .saturating_add(snapshot.error.as_ref().map_or(0, String::len));
+        check_write_budget(approx_bytes, "operation snapshot")?;
         let finding_count = i64::try_from(snapshot.finding_count).unwrap_or(i64::MAX);
         let conn = self.lock_conn();
+        self.confinement.verify_live(&conn)?;
         conn.execute(
             "INSERT INTO security_operations
                 (operation_id, plan_id, scan_id, state, created_at, updated_at, finding_count, error_text)
@@ -665,6 +699,15 @@ fn row_to_operation_snapshot(
     Ok(parsed)
 }
 
+fn check_write_budget(bytes: usize, label: &str) -> Result<(), SecurityError> {
+    if bytes > MAX_STORE_WRITE_BYTES {
+        return Err(SecurityError::LimitExceeded(format!(
+            "{label} write payload size {bytes} bytes exceeds store write budget {MAX_STORE_WRITE_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_bundle_invariants(bundle: &SecurityScanBundle) -> Result<(), SecurityError> {
     validate_prefixed_id(&bundle.scan.id, "secscan_")?;
     if bundle.findings.len() > DEFAULT_MAX_FINDINGS_PER_SCAN {
@@ -690,6 +733,20 @@ fn validate_bundle_invariants(bundle: &SecurityScanBundle) -> Result<(), Securit
                 finding.id, bundle.scan.id
             )));
         }
+        if finding.evidence.len() > MAX_EVIDENCE_PER_FINDING {
+            return Err(SecurityError::LimitExceeded(format!(
+                "finding `{}` evidence count {} exceeds maximum {MAX_EVIDENCE_PER_FINDING}",
+                finding.id,
+                finding.evidence.len()
+            )));
+        }
+        if finding.occurrences.len() > MAX_LOCATIONS_PER_OCCURRENCE {
+            return Err(SecurityError::LimitExceeded(format!(
+                "finding `{}` occurrence count {} exceeds maximum {MAX_LOCATIONS_PER_OCCURRENCE}",
+                finding.id,
+                finding.occurrences.len()
+            )));
+        }
         let mut evidence_ids = BTreeSet::new();
         for ev in &finding.evidence {
             if !evidence_ids.insert(ev.id.as_str()) {
@@ -707,6 +764,20 @@ fn validate_bundle_invariants(bundle: &SecurityScanBundle) -> Result<(), Securit
                     occ.id, finding.id
                 )));
             }
+            if occ.locations.len() > MAX_LOCATIONS_PER_OCCURRENCE {
+                return Err(SecurityError::LimitExceeded(format!(
+                    "occurrence `{}` location count {} exceeds maximum {MAX_LOCATIONS_PER_OCCURRENCE}",
+                    occ.id,
+                    occ.locations.len()
+                )));
+            }
+            if occ.evidence_ids.len() > MAX_EVIDENCE_PER_FINDING {
+                return Err(SecurityError::LimitExceeded(format!(
+                    "occurrence `{}` evidence reference count {} exceeds maximum {MAX_EVIDENCE_PER_FINDING}",
+                    occ.id,
+                    occ.evidence_ids.len()
+                )));
+            }
             for ref_ev in &occ.evidence_ids {
                 if !evidence_ids.contains(ref_ev.as_str()) {
                     return Err(SecurityError::InvalidArgument(format!(
@@ -714,6 +785,28 @@ fn validate_bundle_invariants(bundle: &SecurityScanBundle) -> Result<(), Securit
                         occ.id
                     )));
                 }
+            }
+        }
+        if finding.validation.evidence_ids.len() > MAX_EVIDENCE_PER_FINDING {
+            return Err(SecurityError::LimitExceeded(format!(
+                "finding `{}` validation evidence reference count {} exceeds maximum {MAX_EVIDENCE_PER_FINDING}",
+                finding.id,
+                finding.validation.evidence_ids.len()
+            )));
+        }
+        let mut seen_val_ev = BTreeSet::new();
+        for ref_ev in &finding.validation.evidence_ids {
+            if !seen_val_ev.insert(ref_ev.as_str()) {
+                return Err(SecurityError::InvalidArgument(format!(
+                    "finding `{}` validation lists duplicate evidence id `{ref_ev}`",
+                    finding.id
+                )));
+            }
+            if !evidence_ids.contains(ref_ev.as_str()) {
+                return Err(SecurityError::InvalidArgument(format!(
+                    "finding `{}` validation references missing evidence `{ref_ev}`",
+                    finding.id
+                )));
             }
         }
     }

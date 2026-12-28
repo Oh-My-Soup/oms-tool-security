@@ -41,9 +41,9 @@ use self::{
         verify_deny_all_redirect_response,
     },
     normalize::{
-        is_attributed_to_configuration, json_u64, normalize_cloud_finding, normalize_configuration,
-        optional_non_empty_str, render_cloud_report, repository_identity, require_non_empty_str,
-        require_object,
+        CloudAttribution, check_configuration_attribution, json_u64, normalize_cloud_finding,
+        normalize_configuration, optional_non_empty_str, render_cloud_report, repository_identity,
+        require_non_empty_str, require_object,
     },
 };
 use crate::{
@@ -711,8 +711,17 @@ impl CloudSecurityClient {
 
         let mut details = Vec::new();
         for summary in &summaries {
-            if !is_attributed_to_configuration(summary, configuration) {
-                continue;
+            match check_configuration_attribution(summary, configuration) {
+                CloudAttribution::Matching => {}
+                CloudAttribution::OtherConfiguration(_) => continue,
+                CloudAttribution::Missing => {
+                    return Err(SecurityError::CloudApi {
+                        status: None,
+                        message:
+                            "cloud finding summary missing required configured_scan_id attribution"
+                                .to_owned(),
+                    });
+                }
             }
             let obj = require_object(summary, "cloud finding summary")?;
             let finding_id = require_non_empty_str(
@@ -722,8 +731,25 @@ impl CloudSecurityClient {
             let encoded_id = encode_path_segment(&finding_id)?;
             let path = format!("scan-findings/{encoded_id}");
             let detail = self.send_json("GET", &path, &[], None, epochs).await?;
-            if is_attributed_to_configuration(&detail, configuration) {
-                details.push(detail);
+            match check_configuration_attribution(&detail, configuration) {
+                CloudAttribution::Matching => details.push(detail),
+                CloudAttribution::Missing => {
+                    return Err(SecurityError::CloudApi {
+                        status: None,
+                        message: format!(
+                            "cloud finding `{finding_id}` detail missing required configured_scan_id attribution"
+                        ),
+                    });
+                }
+                CloudAttribution::OtherConfiguration(other) => {
+                    return Err(SecurityError::CloudApi {
+                        status: None,
+                        message: format!(
+                            "cloud finding `{finding_id}` detail attributed to `{other}`, expected `{}`",
+                            configuration.id
+                        ),
+                    });
+                }
             }
         }
         Ok(details)

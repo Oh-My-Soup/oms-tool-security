@@ -39,14 +39,42 @@ pub(crate) struct ScanExecutionContext {
     pub(crate) active_ops: Arc<Mutex<BTreeMap<String, ActiveOperation>>>,
 }
 
+/// Aborts the host-cancellation bridge task as soon as scan execution exits or is dropped.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Bridge host `external_cancel` into the single operation `cancel_tx` channel so both
+/// `SecurityCoordinator::cancel` and host invocation cancellation/deadlines drive the exact same
+/// [`CancelSignal`] observed by the scan runner.
+fn spawn_cancel_bridge(
+    mut external_cancel: CancelSignal,
+    cancel_tx: watch::Sender<bool>,
+) -> AbortOnDrop {
+    if external_cancel.is_cancelled() {
+        let _prev = cancel_tx.send_replace(true);
+    }
+    let handle = tokio::spawn(async move {
+        external_cancel.cancelled().await;
+        let _prev = cancel_tx.send_replace(true);
+    });
+    AbortOnDrop(handle)
+}
+
 pub(crate) async fn execute_scan_operation(
     exec_ctx: ScanExecutionContext,
     mut snapshot: SecurityOperationSnapshot,
+    cancel_tx: watch::Sender<bool>,
     op_cancel: &mut CancelSignal,
-    mut external_cancel: CancelSignal,
+    external_cancel: CancelSignal,
 ) -> SecurityOperationSnapshot {
     let started_ms = exec_ctx.clock.now_unix_ms();
     let started_at = format_utc_iso8601(started_ms);
+    let _cancel_bridge = spawn_cancel_bridge(external_cancel, cancel_tx);
 
     update_snapshot_state(
         &mut snapshot,
@@ -76,12 +104,13 @@ pub(crate) async fn execute_scan_operation(
         return snapshot;
     }
 
-    if op_cancel.is_cancelled() || external_cancel.is_cancelled() {
+    if op_cancel.is_cancelled() {
         return finalize_cancelled(&exec_ctx, &mut snapshot, &started_at);
     }
 
     let runner_cancel = op_cancel.clone();
     let scan_result = tokio::select! {
+        biased;
         res = exec_ctx.runner.run_scan(
             &exec_ctx.workspace_root,
             &exec_ctx.plan,
@@ -90,8 +119,9 @@ pub(crate) async fn execute_scan_operation(
             &exec_ctx.scrubber,
             runner_cancel,
         ) => res,
-        () = op_cancel.cancelled() => Err(SecurityError::Cancelled("security scan cancelled".to_owned())),
-        () = external_cancel.cancelled() => Err(SecurityError::Cancelled("security scan cancelled".to_owned())),
+        () = op_cancel.cancelled() => {
+            Err(SecurityError::Cancelled("security scan cancelled".to_owned()))
+        }
     };
 
     let finished_ms = exec_ctx.clock.now_unix_ms();
@@ -100,26 +130,66 @@ pub(crate) async fn execute_scan_operation(
 
     match scan_result {
         Ok(output) => {
+            let is_partial = output.truncated || !output.deferred.is_empty();
+            let mut deferred = output.deferred;
+            if is_partial && deferred.is_empty() {
+                deferred.push(SecurityCoverageDeferred {
+                    id: "scan-truncated".to_owned(),
+                    reason: "Security scan stopped before covering the full planned scope"
+                        .to_owned(),
+                    paths: Vec::new(),
+                });
+            }
+            let partial_summary = is_partial.then(|| {
+                deferred
+                    .iter()
+                    .map(|item| item.reason.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            });
+
+            let scan_status = if is_partial {
+                SecurityScanStatus::Partial
+            } else {
+                SecurityScanStatus::Completed
+            };
+            let op_state = if is_partial {
+                SecurityOperationState::Partial
+            } else {
+                SecurityOperationState::Completed
+            };
+
             let mut bundle = build_initial_bundle(
                 &exec_ctx.plan,
                 &snapshot,
                 &started_at,
-                SecurityScanStatus::Completed,
-                None,
+                scan_status,
+                partial_summary.clone(),
             );
             bundle.scan.completed_at = Some(completed_at);
             bundle.scan.finding_ids = output.findings.iter().map(|item| item.id.clone()).collect();
-            bundle.scan.coverage.completeness = SecurityCoverageCompleteness::Complete;
-            bundle.scan.coverage.deferred.clear();
+            if is_partial {
+                bundle.scan.coverage.completeness = SecurityCoverageCompleteness::Partial;
+                bundle.scan.coverage.deferred = deferred;
+            } else {
+                bundle.scan.coverage.completeness = SecurityCoverageCompleteness::Complete;
+                bundle.scan.coverage.deferred.clear();
+            }
             bundle.scan.metrics = Some(SecurityScanMetrics {
                 runtime_ms: Some(runtime_ms),
                 files_scanned: Some(output.files_scanned),
                 bytes_scanned: Some(output.bytes_scanned),
             });
             bundle.findings = output.findings;
+            let report_suffix = partial_summary
+                .as_ref()
+                .map_or_else(String::new, |summary| {
+                    format!("- Coverage: partial ({summary})\n")
+                });
             bundle.report = Some(format!(
-                "# OMS Security Scan Report\n\n- Scan: {}\n- Findings: {}\n- Files scanned: {}\n",
+                "# OMS Security Scan Report\n\n- Scan: {}\n- Status: {}\n- Findings: {}\n- Files scanned: {}\n{report_suffix}",
                 bundle.scan.id,
+                scan_status.as_str(),
                 bundle.findings.len(),
                 output.files_scanned
             ));
@@ -133,8 +203,8 @@ pub(crate) async fn execute_scan_operation(
                     snapshot.finding_count = count;
                     update_snapshot_state(
                         &mut snapshot,
-                        SecurityOperationState::Completed,
-                        None,
+                        op_state,
+                        partial_summary,
                         &exec_ctx.store,
                         &exec_ctx.active_ops,
                         exec_ctx.clock.as_ref(),

@@ -55,7 +55,10 @@ fn full_workspace_grants() -> Vec<CapabilitySpec> {
     ]
 }
 
-fn cloud_and_workspace_grants(secret_handle: &SecretHandleId) -> Vec<CapabilitySpec> {
+fn cloud_and_workspace_grants(
+    secret_handle: &SecretHandleId,
+    operation: &str,
+) -> Vec<CapabilitySpec> {
     let mut grants = full_workspace_grants();
     grants.push(CapabilitySpec::NetworkConnect {
         origin: "https://chatgpt.com".to_owned(),
@@ -65,7 +68,7 @@ fn cloud_and_workspace_grants(secret_handle: &SecretHandleId) -> Vec<CapabilityS
     grants.push(CapabilitySpec::SecretUse {
         secret_handle: secret_handle.clone(),
         destination_origin: "https://chatgpt.com".to_owned(),
-        operation: "cloud".to_owned(),
+        operation: operation.to_owned(),
     });
     grants
 }
@@ -862,14 +865,13 @@ async fn security_scan_tool_executes_all_four_cloud_actions_over_pinned_broker()
     );
 
     let tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws).with_cloud_client(client));
-    let grants = cloud_and_workspace_grants(&secret_handle);
 
     // 1. cloud_scans
     let scans_out = tool
         .execute(
             invoke_arg(
                 serde_json::json!({ "action": "cloud_scans" }),
-                grants.clone(),
+                cloud_and_workspace_grants(&secret_handle, "cloud_scans"),
             ),
             tool_ctx(),
         )
@@ -894,7 +896,7 @@ async fn security_scan_tool_executes_all_four_cloud_actions_over_pinned_broker()
                     "environment_id": "env_prod",
                     "lookback_days": 14
                 }),
-                grants.clone(),
+                cloud_and_workspace_grants(&secret_handle, "cloud_start"),
             ),
             tool_ctx(),
         )
@@ -910,7 +912,7 @@ async fn security_scan_tool_executes_all_four_cloud_actions_over_pinned_broker()
                     "action": "cloud_status",
                     "cloud_configuration_id": "cfg_cloud_1"
                 }),
-                grants.clone(),
+                cloud_and_workspace_grants(&secret_handle, "cloud_status"),
             ),
             tool_ctx(),
         )
@@ -934,7 +936,7 @@ async fn security_scan_tool_executes_all_four_cloud_actions_over_pinned_broker()
                     "cloud_configuration_id": "cfg_cloud_1",
                     "expected_repo_url": "git@github.com:org/demo.git"
                 }),
-                grants.clone(),
+                cloud_and_workspace_grants(&secret_handle, "cloud_pull"),
             ),
             tool_ctx(),
         )
@@ -951,7 +953,7 @@ async fn security_scan_tool_executes_all_four_cloud_actions_over_pinned_broker()
         .execute(
             invoke_arg(
                 serde_json::json!({ "action": "list", "scan_id": imported_scan_id }),
-                grants,
+                full_workspace_grants(),
             ),
             tool_ctx(),
         )
@@ -979,11 +981,7 @@ impl SecurityScanRunner for ImmediateScanRunner {
         _scrubber: &SecretScrubber,
         _cancel: CancelSignal,
     ) -> Result<StaticScanOutput, SecurityError> {
-        Ok(StaticScanOutput {
-            findings: Vec::new(),
-            files_scanned: 1,
-            bytes_scanned: 16,
-        })
+        Ok(StaticScanOutput::complete(Vec::new(), 1, 16))
     }
 }
 

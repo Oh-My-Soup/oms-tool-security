@@ -21,7 +21,9 @@ use oms_sdk::{CancelSignal, Clock, SystemClock};
 pub use self::scanner::{StaticScanLimits, StaticScanOutput};
 use self::{
     execution::{ActiveOperation, ScanExecutionContext, execute_scan_operation},
-    scanner::{compute_confined_tree_digest, normalize_scope_paths, run_confined_static_scan},
+    scanner::{
+        compute_confined_tree_digest, normalize_scope_paths, run_confined_static_scan_async,
+    },
 };
 use crate::{
     comparison::{DifferentialReport, FindingComparisonReport},
@@ -78,15 +80,16 @@ impl SecurityScanRunner for ConfinedStaticScanRunner {
         scrubber: &SecretScrubber,
         cancel: CancelSignal,
     ) -> Result<StaticScanOutput, SecurityError> {
-        run_confined_static_scan(
-            workspace_root,
-            plan,
-            scan_id,
-            created_at,
+        run_confined_static_scan_async(
+            workspace_root.to_path_buf(),
+            plan.clone(),
+            scan_id.to_owned(),
+            created_at.to_owned(),
             self.limits,
-            scrubber,
-            &cancel,
+            scrubber.clone(),
+            cancel,
         )
+        .await
     }
 }
 
@@ -256,7 +259,7 @@ impl SecurityCoordinator {
         &self,
         request: &SecurityPreflightRequest,
     ) -> Result<SecurityScanPlan, SecurityError> {
-        let plan = self.build_plan(request)?;
+        let plan = build_plan_for_config(&self.config, request, &CancelSignal::never())?;
         let store = self.store()?;
         store.put_plan(&plan)?;
         Ok(plan)
@@ -272,7 +275,8 @@ impl SecurityCoordinator {
         let plan = store.get_plan(&request.plan_id)?.ok_or_else(|| {
             SecurityError::NotFound(format!("unknown security scan plan `{}`", request.plan_id))
         })?;
-        self.verify_plan_freshness(&plan)?;
+        self.verify_plan_freshness_async(&plan, external_cancel.clone())
+            .await?;
 
         // Early capacity check before creating a new persisted operation row (`CS-37`).
         {
@@ -307,6 +311,7 @@ impl SecurityCoordinator {
         if external_cancel.is_cancelled() {
             let _prev = cancel_tx.send_replace(true);
         }
+        let bridge_cancel_tx = cancel_tx.clone();
 
         let exec_ctx = ScanExecutionContext {
             workspace_root: self.config.workspace_root.clone(),
@@ -319,7 +324,14 @@ impl SecurityCoordinator {
         };
         let initial_task = initial_snapshot.clone();
         let task_future = async move {
-            execute_scan_operation(exec_ctx, initial_task, &mut op_cancel, external_cancel).await
+            execute_scan_operation(
+                exec_ctx,
+                initial_task,
+                bridge_cancel_tx,
+                &mut op_cancel,
+                external_cancel,
+            )
+            .await
         };
 
         // Insert the active operation atomically with spawning (under the mutex) so a
@@ -572,143 +584,42 @@ impl SecurityCoordinator {
         SarifCodec::export_sarif_2_1(&bundle, &opts)
     }
 
-    fn build_plan(
+    async fn verify_plan_freshness_async(
         &self,
-        request: &SecurityPreflightRequest,
-    ) -> Result<SecurityScanPlan, SecurityError> {
-        let boundary = WorkspaceBoundary::new(&self.config.workspace_root)?;
-        let canonical_root = boundary.canonical_root().map_or_else(
-            || boundary.as_path().to_path_buf(),
-            std::borrow::Cow::into_owned,
-        );
-        let canonical_root_str = canonical_root.to_string_lossy().into_owned();
-        let display_name = canonical_root.file_name().map_or_else(
-            || "repository".to_owned(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-
-        let include_paths = normalize_scope_paths(&request.target.include_paths)?;
-        let exclude_paths = normalize_scope_paths(&request.target.exclude_paths)?;
-
-        match request.target.kind {
-            SecurityTargetKind::ScopedPath if include_paths.is_empty() => {
-                return Err(SecurityError::InvalidArgument(
-                    "scoped_path security scans require at least one include_paths entry"
-                        .to_owned(),
-                ));
+        plan: &SecurityScanPlan,
+        cancel: CancelSignal,
+    ) -> Result<(), SecurityError> {
+        let config = self.config.clone();
+        let expected_plan = plan.clone();
+        tokio::task::spawn_blocking(move || {
+            let recomputed_req = SecurityPreflightRequest {
+                target: SecurityTargetRequest {
+                    kind: expected_plan.target.kind,
+                    include_paths: expected_plan.target.include_paths.clone(),
+                    exclude_paths: expected_plan.target.exclude_paths.clone(),
+                    base_revision: expected_plan.target.base_revision.clone(),
+                    head_revision: expected_plan.target.head_revision.clone(),
+                },
+                knowledge_base_paths: expected_plan
+                    .knowledge_bases
+                    .iter()
+                    .map(|kb| kb.path.clone())
+                    .collect(),
+                model: Some(expected_plan.model.clone()),
+            };
+            let current = build_plan_for_config(&config, &recomputed_req, &cancel)?;
+            if current.fingerprint != expected_plan.fingerprint {
+                return Err(SecurityError::StalePlan {
+                    expected: expected_plan.fingerprint,
+                    actual: current.fingerprint,
+                });
             }
-            SecurityTargetKind::RefDiff => {
-                if request
-                    .target
-                    .base_revision
-                    .as_deref()
-                    .is_none_or(|val| val.trim().is_empty())
-                    || request
-                        .target
-                        .head_revision
-                        .as_deref()
-                        .is_none_or(|val| val.trim().is_empty())
-                {
-                    return Err(SecurityError::InvalidArgument(
-                        "ref_diff preflight requires non-empty base_revision and head_revision"
-                            .to_owned(),
-                    ));
-                }
-            }
-            SecurityTargetKind::Imported => {
-                return Err(SecurityError::InvalidArgument(
-                    "target_kind `imported` cannot be planned via preflight".to_owned(),
-                ));
-            }
-            SecurityTargetKind::Repository
-            | SecurityTargetKind::ScopedPath
-            | SecurityTargetKind::WorkingTree => {}
-        }
-
-        for rel in include_paths.iter().chain(exclude_paths.iter()) {
-            let candidate = canonical_root.join(rel);
-            let _contained = boundary.resolve(&candidate)?;
-        }
-
-        let knowledge_bases = hash_knowledge_bases(&canonical_root, &request.knowledge_base_paths)?;
-
-        let tree_digest = compute_confined_tree_digest(
-            &canonical_root,
-            &include_paths,
-            &exclude_paths,
-            self.config.scan_limits,
-        )?;
-
-        let target = SecurityTarget {
-            kind: request.target.kind,
-            repository_root: canonical_root_str.clone(),
-            display_name,
-            revision: None,
-            base_revision: request.target.base_revision.clone(),
-            head_revision: request.target.head_revision.clone(),
-            include_paths,
-            exclude_paths,
-            tree_digest,
-        };
-
-        let model = request
-            .model
-            .clone()
-            .unwrap_or_else(|| self.config.default_model.clone());
-        let config_fingerprint = compute_config_fingerprint(&self.config);
-        let workflow_fingerprint = compute_workflow_fingerprint();
-
-        let material = serde_json::json!({
-            "repositoryRoot": canonical_root_str,
-            "target": target,
-            "knowledgeBases": knowledge_bases,
-            "model": model,
-            "configFingerprint": config_fingerprint,
-            "workflowFingerprint": workflow_fingerprint,
-        });
-        let fingerprint = format!(
-            "oms-security-plan/v1:sha256:{}",
-            sha256_hex(canonical_security_json(&material).as_bytes())
-        );
-
-        Ok(SecurityScanPlan {
-            id: create_plan_id(&fingerprint),
-            project_key: encode_project_key(&canonical_root_str),
-            created_at: format_utc_iso8601(self.config.clock.now_unix_ms()),
-            repository_root: canonical_root_str,
-            target,
-            knowledge_bases,
-            model,
-            config_fingerprint,
-            workflow_fingerprint,
-            fingerprint,
+            Ok(())
         })
-    }
-
-    fn verify_plan_freshness(&self, plan: &SecurityScanPlan) -> Result<(), SecurityError> {
-        let recomputed_req = SecurityPreflightRequest {
-            target: SecurityTargetRequest {
-                kind: plan.target.kind,
-                include_paths: plan.target.include_paths.clone(),
-                exclude_paths: plan.target.exclude_paths.clone(),
-                base_revision: plan.target.base_revision.clone(),
-                head_revision: plan.target.head_revision.clone(),
-            },
-            knowledge_base_paths: plan
-                .knowledge_bases
-                .iter()
-                .map(|kb| kb.path.clone())
-                .collect(),
-            model: Some(plan.model.clone()),
-        };
-        let current = self.build_plan(&recomputed_req)?;
-        if current.fingerprint != plan.fingerprint {
-            return Err(SecurityError::StalePlan {
-                expected: plan.fingerprint.clone(),
-                actual: current.fingerprint,
-            });
-        }
-        Ok(())
+        .await
+        .map_err(|err| {
+            SecurityError::Store(format!("plan freshness verification task failed: {err}"))
+        })?
     }
 
     fn lock_store(&self) -> MutexGuard<'_, Option<Arc<FindingStore>>> {
@@ -720,6 +631,115 @@ impl SecurityCoordinator {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+fn build_plan_for_config(
+    config: &SecurityCoordinatorConfig,
+    request: &SecurityPreflightRequest,
+    cancel: &CancelSignal,
+) -> Result<SecurityScanPlan, SecurityError> {
+    let boundary = WorkspaceBoundary::new(&config.workspace_root)?;
+    let canonical_root = boundary.canonical_root().map_or_else(
+        || boundary.as_path().to_path_buf(),
+        std::borrow::Cow::into_owned,
+    );
+    let canonical_root_str = canonical_root.to_string_lossy().into_owned();
+    let display_name = canonical_root.file_name().map_or_else(
+        || "repository".to_owned(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+
+    let include_paths = normalize_scope_paths(&request.target.include_paths)?;
+    let exclude_paths = normalize_scope_paths(&request.target.exclude_paths)?;
+
+    match request.target.kind {
+        SecurityTargetKind::ScopedPath if include_paths.is_empty() => {
+            return Err(SecurityError::InvalidArgument(
+                "scoped_path security scans require at least one include_paths entry".to_owned(),
+            ));
+        }
+        SecurityTargetKind::RefDiff => {
+            if request
+                .target
+                .base_revision
+                .as_deref()
+                .is_none_or(|val| val.trim().is_empty())
+                || request
+                    .target
+                    .head_revision
+                    .as_deref()
+                    .is_none_or(|val| val.trim().is_empty())
+            {
+                return Err(SecurityError::InvalidArgument(
+                    "ref_diff preflight requires non-empty base_revision and head_revision"
+                        .to_owned(),
+                ));
+            }
+        }
+        SecurityTargetKind::Imported => {
+            return Err(SecurityError::InvalidArgument(
+                "target_kind `imported` cannot be planned via preflight".to_owned(),
+            ));
+        }
+        SecurityTargetKind::Repository
+        | SecurityTargetKind::ScopedPath
+        | SecurityTargetKind::WorkingTree => {}
+    }
+
+    for rel in include_paths.iter().chain(exclude_paths.iter()) {
+        let candidate = canonical_root.join(rel);
+        let _contained = boundary.resolve(&candidate)?;
+    }
+
+    let knowledge_bases = hash_knowledge_bases(&canonical_root, &request.knowledge_base_paths)?;
+
+    let tree_digest =
+        compute_confined_tree_digest(&canonical_root, &include_paths, &exclude_paths, cancel)?;
+
+    let target = SecurityTarget {
+        kind: request.target.kind,
+        repository_root: canonical_root_str.clone(),
+        display_name,
+        revision: None,
+        base_revision: request.target.base_revision.clone(),
+        head_revision: request.target.head_revision.clone(),
+        include_paths,
+        exclude_paths,
+        tree_digest,
+    };
+
+    let model = request
+        .model
+        .clone()
+        .unwrap_or_else(|| config.default_model.clone());
+    let config_fingerprint = compute_config_fingerprint(config);
+    let workflow_fingerprint = compute_workflow_fingerprint();
+
+    let material = serde_json::json!({
+        "repositoryRoot": canonical_root_str,
+        "target": target,
+        "knowledgeBases": knowledge_bases,
+        "model": model,
+        "configFingerprint": config_fingerprint,
+        "workflowFingerprint": workflow_fingerprint,
+    });
+    let fingerprint = format!(
+        "oms-security-plan/v1:sha256:{}",
+        sha256_hex(canonical_security_json(&material).as_bytes())
+    );
+
+    Ok(SecurityScanPlan {
+        id: create_plan_id(&fingerprint),
+        project_key: encode_project_key(&canonical_root_str),
+        created_at: format_utc_iso8601(config.clock.now_unix_ms()),
+        repository_root: canonical_root_str,
+        target,
+        knowledge_bases,
+        model,
+        config_fingerprint,
+        workflow_fingerprint,
+        fingerprint,
+    })
 }
 
 fn hash_knowledge_bases(

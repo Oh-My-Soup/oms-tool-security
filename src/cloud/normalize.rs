@@ -9,7 +9,8 @@ use crate::{
     cloud::{CloudScanConfiguration, CloudScanStats},
     error::SecurityError,
     types::{
-        FindingFingerprintInput, SecurityConfidence, SecurityConfidenceLevel, SecurityDisposition,
+        FindingFingerprintInput, MAX_EVIDENCE_PER_FINDING, MAX_LOCATIONS_PER_OCCURRENCE,
+        SecurityConfidence, SecurityConfidenceLevel, SecurityDisposition,
         SecurityDispositionStatus, SecurityEvidence, SecurityEvidenceKind, SecurityFinding,
         SecurityLocation, SecurityOccurrence, SecurityProducer, SecurityProducerKind,
         SecurityProvenance, SecuritySeverity, SecuritySeverityLevel, SecurityTaxonomy,
@@ -18,6 +19,20 @@ use crate::{
         repository_relative_path, sha256_hex,
     },
 };
+
+/// Upper bound on raw array items inspected for per-finding cloud location arrays (`CS-37`).
+const MAX_RAW_CLOUD_ITEMS_PER_FIELD: usize = 1_024;
+
+/// Attribution classification of a cloud finding summary or detail against a target configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CloudAttribution {
+    /// Explicitly carries `configured_scan_id` matching `configuration.id` or `source_id`.
+    Matching,
+    /// Explicitly carries `configured_scan_id` belonging to a different configuration.
+    OtherConfiguration(String),
+    /// Missing or empty `configured_scan_id` (must fail closed).
+    Missing,
+}
 
 pub(crate) fn require_object<'a>(
     value: &'a serde_json::Value,
@@ -88,18 +103,33 @@ pub(crate) fn normalize_configuration(
     })
 }
 
-pub(crate) fn is_attributed_to_configuration(
+pub(crate) fn check_configuration_attribution(
     item: &serde_json::Value,
     configuration: &CloudScanConfiguration,
-) -> bool {
+) -> CloudAttribution {
     let Some(configured_id) = item
         .as_object()
         .and_then(|obj| optional_non_empty_str(obj.get("configured_scan_id")))
     else {
-        return true;
+        return CloudAttribution::Missing;
     };
-    configured_id == configuration.id
+    if configured_id == configuration.id
         || configuration.source_id.as_deref() == Some(configured_id.as_str())
+    {
+        CloudAttribution::Matching
+    } else {
+        CloudAttribution::OtherConfiguration(configured_id)
+    }
+}
+
+pub(crate) fn is_attributed_to_configuration(
+    item: &serde_json::Value,
+    configuration: &CloudScanConfiguration,
+) -> bool {
+    matches!(
+        check_configuration_attribution(item, configuration),
+        CloudAttribution::Matching
+    )
 }
 
 pub(crate) fn normalize_cloud_finding(
@@ -109,6 +139,15 @@ pub(crate) fn normalize_cloud_finding(
     imported_at: &str,
 ) -> Result<SecurityFinding, SecurityError> {
     let obj = require_object(raw, "cloud finding detail")?;
+    let cloud_id = require_non_empty_str(obj.get("hid").or_else(|| obj.get("id")), "finding id")?;
+    if !is_attributed_to_configuration(raw, configuration) {
+        return Err(SecurityError::CloudApi {
+            status: None,
+            message: format!(
+                "cloud finding `{cloud_id}` is missing or has mismatched configured_scan_id attribution"
+            ),
+        });
+    }
     let commit = obj
         .get("commit_analysis")
         .and_then(serde_json::Value::as_object);
@@ -119,7 +158,6 @@ pub(crate) fn normalize_cloud_finding(
             .or_else(|| obj.get("title")),
         "finding title",
     )?;
-    let cloud_id = require_non_empty_str(obj.get("hid").or_else(|| obj.get("id")), "finding id")?;
     let rule_id = commit
         .and_then(|map| optional_non_empty_str(map.get("rule_id")))
         .unwrap_or_else(|| {
@@ -304,6 +342,12 @@ fn extract_cloud_locations_and_evidence(
         .and_then(|map| map.get("relevant_lines"))
         .and_then(serde_json::Value::as_array)
     {
+        if lines.len() > MAX_RAW_CLOUD_ITEMS_PER_FIELD {
+            return Err(SecurityError::LimitExceeded(format!(
+                "cloud finding relevant_lines count {} exceeds maximum {MAX_RAW_CLOUD_ITEMS_PER_FIELD}",
+                lines.len()
+            )));
+        }
         for (idx, item) in lines.iter().enumerate() {
             let Some(line_obj) = item.as_object() else {
                 continue;
@@ -329,6 +373,17 @@ fn extract_cloud_locations_and_evidence(
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|val| u32::try_from(val).ok())
                 .filter(|val| *val >= start_line);
+
+            if locations.len() >= MAX_LOCATIONS_PER_OCCURRENCE {
+                return Err(SecurityError::LimitExceeded(format!(
+                    "cloud finding location count exceeds maximum {MAX_LOCATIONS_PER_OCCURRENCE}"
+                )));
+            }
+            if evidence.len() >= MAX_EVIDENCE_PER_FINDING {
+                return Err(SecurityError::LimitExceeded(format!(
+                    "cloud finding evidence count exceeds maximum {MAX_EVIDENCE_PER_FINDING}"
+                )));
+            }
 
             let loc = SecurityLocation {
                 path: rel_path,
@@ -358,6 +413,12 @@ fn extract_cloud_locations_and_evidence(
             .and_then(|map| map.get("files_involved"))
             .and_then(serde_json::Value::as_array)
         {
+            if files.len() > MAX_RAW_CLOUD_ITEMS_PER_FIELD {
+                return Err(SecurityError::LimitExceeded(format!(
+                    "cloud finding files_involved count {} exceeds maximum {MAX_RAW_CLOUD_ITEMS_PER_FIELD}",
+                    files.len()
+                )));
+            }
             for item in files {
                 if let Some(raw_path) = item.as_str() {
                     let Some(rel_path) = repository_relative_path(raw_path.trim()) else {
@@ -365,6 +426,11 @@ fn extract_cloud_locations_and_evidence(
                             "cloud finding file `{raw_path}` escapes repository root"
                         )));
                     };
+                    if locations.len() >= MAX_LOCATIONS_PER_OCCURRENCE {
+                        return Err(SecurityError::LimitExceeded(format!(
+                            "cloud finding location count exceeds maximum {MAX_LOCATIONS_PER_OCCURRENCE}"
+                        )));
+                    }
                     locations.push(SecurityLocation {
                         path: rel_path,
                         start_line: 1,
@@ -389,6 +455,11 @@ fn extract_cloud_locations_and_evidence(
         optional_non_empty_str(map.get("validation_report"))
             .or_else(|| optional_non_empty_str(map.get("fix_check_report")))
     }) {
+        if evidence.len() >= MAX_EVIDENCE_PER_FINDING {
+            return Err(SecurityError::LimitExceeded(format!(
+                "cloud finding evidence count exceeds maximum {MAX_EVIDENCE_PER_FINDING}"
+            )));
+        }
         let ordinal = evidence.len();
         evidence.push(SecurityEvidence {
             id: create_evidence_id(seed, "Cloud validation", ordinal),

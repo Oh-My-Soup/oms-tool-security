@@ -203,9 +203,6 @@ pub(crate) fn normalize_sarif_locations(
 ) -> Result<Vec<SecurityLocation>, SecurityError> {
     let mut locations = Vec::new();
     for wrapper in result.locations.as_deref().unwrap_or(&[]) {
-        if locations.len() >= MAX_LOCATIONS_PER_OCCURRENCE {
-            break;
-        }
         let Some(physical) = wrapper.physical_location.as_ref() else {
             continue;
         };
@@ -218,6 +215,11 @@ pub(crate) fn normalize_sarif_locations(
         let Some(start_line) = region.start_line.filter(|line| *line >= 1) else {
             continue;
         };
+        if locations.len() >= MAX_LOCATIONS_PER_OCCURRENCE {
+            return Err(SecurityError::LimitExceeded(format!(
+                "SARIF result location count exceeds maximum {MAX_LOCATIONS_PER_OCCURRENCE}"
+            )));
+        }
         let resolved_rel = resolve_sarif_artifact_path(artifact, run, boundary, canonical_root)?;
         locations.push(SecurityLocation {
             path: resolved_rel,

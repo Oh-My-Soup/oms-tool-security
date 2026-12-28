@@ -64,10 +64,10 @@ pub use sarif::{
     MAX_SARIF_RUNS, SARIF_2_1_SCHEMA_URI, SARIF_2_1_VERSION, SarifCodec, SarifExportOptions,
     SarifImportOptions, SarifLimits,
 };
-pub use store::{DEFAULT_STORE_RELATIVE_PATH, FindingFilter, FindingStore};
+pub use store::{DEFAULT_STORE_RELATIVE_PATH, FindingFilter, FindingStore, MAX_STORE_WRITE_BYTES};
 pub use tool::{
-    SecurityScanAction, SecurityScanInput, SecurityScanTool, SecurityScanToolConfig,
-    ToolLookbackArg, ToolValidationEvidenceArg,
+    DEFAULT_MAX_WRITE_BYTES, SecurityScanAction, SecurityScanInput, SecurityScanTool,
+    SecurityScanToolConfig, ToolLookbackArg, ToolValidationEvidenceArg,
 };
 pub use types::{
     DEFAULT_LIST_LIMIT, DEFAULT_MAX_FINDINGS_PER_SCAN, DEFAULT_MAX_SARIF_JSON_BYTES,

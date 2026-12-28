@@ -1,0 +1,1816 @@
+//! Adversarial regression tests for security and correctness invariants (`CS-53`, `CS-84`):
+//! - Cap truncation propagation (`Partial` status, deferred coverage, full-inventory stale-plan digest)
+//! - Exact `SecretUse.operation` enforcement across all cloud actions
+//! - `FsWrite` byte-budget enforcement across all mutating actions and store payload caps
+//! - Cloud finding configuration attribution and per-finding location/evidence bounds + `put_bundle`
+//!   revalidation (including `finding.validation.evidence_ids`)
+//! - Handle-confined SARIF writes and controlled private SQLite/WAL/SHM creation + ancestor swap detection
+//! - Host cancellation bridging into scan runner signals and cooperative async static scanning
+
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    BranchId, CapabilitySpec, FsConstraints, HttpBrokerRequest, HttpBrokerResponse, LogicalCallId,
+    NetworkProtocol, RedirectPolicy, ResourceHandleId, SecretHandleId, SessionId, ToolInvocation,
+    TurnId,
+};
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, FixedClock, HttpCredentialBroker, ProgressReporter,
+    SdkError, Tool, ToolExecutionContext,
+};
+use oms_tool_security::{
+    CloudClientConfig, CloudFencingEpochs, CloudSecurityClient, ConfinedStaticScanRunner,
+    DEFAULT_MAX_SARIF_JSON_BYTES, DEFAULT_MAX_WRITE_BYTES, FindingComparison,
+    FindingFingerprintInput, FindingStore, MAX_EVIDENCE_PER_FINDING, MAX_LOCATIONS_PER_OCCURRENCE,
+    MAX_STORE_WRITE_BYTES, SECURITY_SCAN_TOOL_ID, SecretScrubber, SecurityConfidence,
+    SecurityConfidenceLevel, SecurityCoordinator, SecurityCoordinatorConfig, SecurityCoverage,
+    SecurityCoverageCompleteness, SecurityDisposition, SecurityDispositionStatus, SecurityError,
+    SecurityEvidence, SecurityEvidenceKind, SecurityFinding, SecurityLocation, SecurityOccurrence,
+    SecurityOperationState, SecurityPreflightRequest, SecurityProducer, SecurityProducerKind,
+    SecurityProvenance, SecurityScan, SecurityScanBundle, SecurityScanPlan, SecurityScanRunner,
+    SecurityScanStatus, SecurityScanTool, SecurityScanToolConfig, SecuritySeverity,
+    SecuritySeverityLevel, SecurityStartRequest, SecurityTarget, SecurityTargetKind,
+    SecurityTaxonomy, SecurityValidation, SecurityValidationStatus, StaticCloudDnsResolver,
+    StaticScanLimits, StaticScanOutput, WORKSPACE_ROOT_HANDLE, create_evidence_id,
+    create_finding_fingerprint, create_finding_id, create_occurrence_id, encode_project_key,
+};
+use tokio::sync::Notify;
+
+fn tool_context_with_cancel(cancel: CancelSignal) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("regression test")),
+        progress: ProgressReporter::noop(LogicalCallId::initial()),
+        cancel,
+        earlier_settled: oms_sdk::EarlierSettled::default(),
+    }
+}
+
+fn tool_context() -> ToolExecutionContext {
+    tool_context_with_cancel(CancelSignal::never())
+}
+
+fn invocation_with_grants(args: serde_json::Value, grants: Vec<CapabilitySpec>) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::initial(),
+        tool_id: SECURITY_SCAN_TOOL_ID.to_owned(),
+        arguments_json: args,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: grants,
+    }
+}
+
+fn tree_read_grant() -> CapabilitySpec {
+    CapabilitySpec::FsRead {
+        root_handle: ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).unwrap(),
+        subpath: None,
+        constraints: FsConstraints {
+            max_read_bytes: None,
+            allow_list_dir: true,
+            allow_subdirectories: true,
+            allowed_extensions: Vec::new(),
+        },
+    }
+}
+
+fn write_grant(max_write_bytes: Option<u64>) -> CapabilitySpec {
+    CapabilitySpec::FsWrite {
+        root_handle: ResourceHandleId::new(WORKSPACE_ROOT_HANDLE).unwrap(),
+        subpath: None,
+        max_write_bytes,
+    }
+}
+
+fn coordinator_with_limits(ws: &Path, limits: StaticScanLimits) -> SecurityCoordinator {
+    let mut cfg = SecurityCoordinatorConfig::new(ws);
+    cfg.scan_limits = limits;
+    cfg.runner = Arc::new(ConfinedStaticScanRunner { limits });
+    cfg.clock = Arc::new(FixedClock::new(1_766_700_000_000));
+    SecurityCoordinator::new_lazy(cfg)
+}
+
+fn build_sample_bundle(scan_id: &str, repo_root: &str) -> SecurityScanBundle {
+    let loc = SecurityLocation {
+        path: "src/app.rs".to_owned(),
+        start_line: 10,
+        end_line: Some(10),
+        start_column: Some(1),
+        end_column: None,
+        role: Some("primary".to_owned()),
+    };
+    let fingerprint = create_finding_fingerprint(FindingFingerprintInput {
+        rule_id: "oms.sec.command-injection-shell",
+        category: "injection",
+        anchor: None,
+        locations: std::slice::from_ref(&loc),
+    });
+    let finding_id = create_finding_id(&fingerprint);
+    let ev_id = create_evidence_id(&fingerprint, "Matched line", 0);
+    let occ_id = create_occurrence_id(&fingerprint, std::slice::from_ref(&loc));
+    let producer = SecurityProducer {
+        kind: SecurityProducerKind::OmsNative,
+        name: "OMS Native Security".to_owned(),
+        version: Some("1.0.0".to_owned()),
+        vendor: Some("OMS".to_owned()),
+        revision: None,
+    };
+
+    let finding = SecurityFinding {
+        id: finding_id.clone(),
+        scan_id: scan_id.to_owned(),
+        fingerprint,
+        rule_id: "oms.sec.command-injection-shell".to_owned(),
+        anchor: None,
+        title: "Shell command sink".to_owned(),
+        summary: "Shell sink detected".to_owned(),
+        severity: SecuritySeverity {
+            level: SecuritySeverityLevel::High,
+            score: Some(8.0),
+            scoring_system: Some("CVSS-3.1".to_owned()),
+            vector: None,
+            rationale: None,
+        },
+        confidence: SecurityConfidence {
+            level: SecurityConfidenceLevel::High,
+            rationale: None,
+        },
+        taxonomy: SecurityTaxonomy {
+            category: "injection".to_owned(),
+            cwe: vec!["CWE-78".to_owned()],
+            tags: Vec::new(),
+        },
+        occurrences: vec![SecurityOccurrence {
+            id: occ_id,
+            locations: vec![loc.clone()],
+            evidence_ids: vec![ev_id.clone()],
+        }],
+        evidence: vec![SecurityEvidence {
+            id: ev_id,
+            kind: SecurityEvidenceKind::Code,
+            label: "Matched line".to_owned(),
+            explanation: "Detected command sink".to_owned(),
+            location: Some(loc),
+            excerpt: Some("Command::new(\"sh\")".to_owned()),
+        }],
+        remediation: None,
+        validation: SecurityValidation {
+            status: SecurityValidationStatus::Unvalidated,
+            summary: None,
+            evidence_ids: Vec::new(),
+            validated_at: None,
+        },
+        disposition: SecurityDisposition {
+            status: SecurityDispositionStatus::Open,
+            rationale: None,
+            updated_at: None,
+            actor: None,
+        },
+        provenance: SecurityProvenance {
+            producer: producer.clone(),
+            created_at: "2026-12-26T00:00:00.000Z".to_owned(),
+            imported_at: None,
+            source_ids: BTreeMap::new(),
+            vendor_fingerprints: BTreeMap::new(),
+            upstream: None,
+            metadata: BTreeMap::new(),
+        },
+        extensions: BTreeMap::new(),
+    };
+
+    SecurityScanBundle {
+        scan: SecurityScan {
+            id: scan_id.to_owned(),
+            project_key: encode_project_key(repo_root),
+            status: SecurityScanStatus::Completed,
+            created_at: "2026-12-26T00:00:00.000Z".to_owned(),
+            started_at: Some("2026-12-26T00:00:00.000Z".to_owned()),
+            completed_at: Some("2026-12-26T00:00:01.000Z".to_owned()),
+            plan_id: None,
+            target: SecurityTarget {
+                kind: SecurityTargetKind::Repository,
+                repository_root: repo_root.to_owned(),
+                display_name: "repo".to_owned(),
+                revision: None,
+                base_revision: None,
+                head_revision: None,
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                tree_digest: "oms-security-tree/v1:sha256:00".to_owned(),
+            },
+            producer: producer.clone(),
+            provenance: SecurityProvenance {
+                producer,
+                created_at: "2026-12-26T00:00:00.000Z".to_owned(),
+                imported_at: None,
+                source_ids: BTreeMap::new(),
+                vendor_fingerprints: BTreeMap::new(),
+                upstream: None,
+                metadata: BTreeMap::new(),
+            },
+            finding_ids: vec![finding_id],
+            coverage: SecurityCoverage {
+                mode: "repository".to_owned(),
+                completeness: SecurityCoverageCompleteness::Complete,
+                inventory_strategy: "repository".to_owned(),
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                surfaces: Vec::new(),
+                explicit_exclusions: Vec::new(),
+                deferred: Vec::new(),
+            },
+            error: None,
+            metrics: None,
+        },
+        findings: vec![finding],
+        report: None,
+    }
+}
+
+// ============================================================================
+// Blocker 1: Truncation propagation & full-inventory stale-plan digests
+// ============================================================================
+
+#[tokio::test]
+async fn static_scan_exceeding_max_files_persists_partial_status_deferred_coverage_and_blocks_lineage()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+    std::fs::write(ws.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+    std::fs::write(ws.join("src/c.rs"), "pub fn c() {}\n").unwrap();
+    std::fs::write(
+        ws.join("src/d.rs"),
+        "let _ = std::process::Command::new(\"sh\");\n",
+    )
+    .unwrap();
+
+    // Baseline full scan finds the vulnerability in `src/d.rs`.
+    let full_coord = coordinator_with_limits(
+        &ws,
+        StaticScanLimits {
+            max_files: 10,
+            max_file_bytes: 64 * 1024,
+            max_findings: 100,
+        },
+    );
+    let full_plan = full_coord
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    let full_op = full_coord
+        .start(
+            &SecurityStartRequest::foreground(full_plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full_op.state, SecurityOperationState::Completed);
+    assert_eq!(full_op.finding_count, 1);
+    let baseline_bundle = full_coord
+        .store()
+        .unwrap()
+        .get_bundle(&full_op.scan_id)
+        .unwrap()
+        .unwrap();
+
+    // Capped scan (`max_files = 2`) omits `src/c.rs` and `src/d.rs` and MUST record Partial.
+    let capped_coord = coordinator_with_limits(
+        &ws,
+        StaticScanLimits {
+            max_files: 2,
+            max_file_bytes: 64 * 1024,
+            max_findings: 100,
+        },
+    );
+    let capped_plan = capped_coord
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    let capped_op = capped_coord
+        .start(
+            &SecurityStartRequest::foreground(capped_plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped_op.state, SecurityOperationState::Partial);
+    assert_eq!(capped_op.finding_count, 0);
+    assert!(capped_op.error.is_some());
+
+    let partial_bundle = capped_coord
+        .store()
+        .unwrap()
+        .get_bundle(&capped_op.scan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(partial_bundle.scan.status, SecurityScanStatus::Partial);
+    assert_eq!(
+        partial_bundle.scan.coverage.completeness,
+        SecurityCoverageCompleteness::Partial
+    );
+    let deferred = &partial_bundle.scan.coverage.deferred;
+    assert!(
+        deferred.iter().any(|entry| {
+            entry.id == "file-limit-exceeded" && entry.paths.iter().any(|path| path == "src/d.rs")
+        }),
+        "expected file-limit-exceeded deferred entry citing src/d.rs, got {deferred:?}"
+    );
+
+    // Lineage comparison MUST refuse the partial after-scan so omitted findings cannot look resolved.
+    let cmp_err =
+        FindingComparison::compare_lineage(&baseline_bundle, &partial_bundle).unwrap_err();
+    assert!(matches!(cmp_err, SecurityError::InvalidArgument(_)));
+}
+
+#[tokio::test]
+async fn static_scan_exceeding_max_file_bytes_persists_partial_status_and_records_truncated_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    let mut big_source = "let ok = 1;\n".repeat(32);
+    big_source.push_str("let _ = std::process::Command::new(\"sh\");\n");
+    std::fs::write(ws.join("src/large.rs"), &big_source).unwrap();
+
+    let coord = coordinator_with_limits(
+        &ws,
+        StaticScanLimits {
+            max_files: 10,
+            max_file_bytes: 128,
+            max_findings: 100,
+        },
+    );
+    let plan = coord
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    let op = coord
+        .start(
+            &SecurityStartRequest::foreground(plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(op.state, SecurityOperationState::Partial);
+    assert_eq!(op.finding_count, 0);
+
+    let bundle = coord
+        .store()
+        .unwrap()
+        .get_bundle(&op.scan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bundle.scan.status, SecurityScanStatus::Partial);
+    assert_eq!(
+        bundle.scan.coverage.completeness,
+        SecurityCoverageCompleteness::Partial
+    );
+    assert!(
+        bundle.scan.coverage.deferred.iter().any(|entry| {
+            entry.id == "file-size-limit-exceeded"
+                && entry.paths.iter().any(|path| path == "src/large.rs")
+        }),
+        "expected file-size-limit-exceeded deferred entry for src/large.rs, got {:?}",
+        bundle.scan.coverage.deferred
+    );
+}
+
+#[tokio::test]
+async fn static_scan_exceeding_max_findings_persists_partial_status_while_exact_cap_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("src/vulns.rs"),
+        "let a = std::process::Command::new(\"sh\");\nlet b = builder.danger_accept_invalid_certs(true);\n",
+    )
+    .unwrap();
+
+    let limits = StaticScanLimits {
+        max_files: 10,
+        max_file_bytes: 64 * 1024,
+        max_findings: 2,
+    };
+    let coord = coordinator_with_limits(&ws, limits);
+
+    // Exactly 2 findings with max_findings = 2 must complete cleanly (zero false-positive truncation).
+    let exact_plan = coord
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    let exact_op = coord
+        .start(
+            &SecurityStartRequest::foreground(exact_plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact_op.state, SecurityOperationState::Completed);
+    assert_eq!(exact_op.finding_count, 2);
+    let exact_bundle = coord
+        .store()
+        .unwrap()
+        .get_bundle(&exact_op.scan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exact_bundle.scan.status, SecurityScanStatus::Completed);
+    assert_eq!(
+        exact_bundle.scan.coverage.completeness,
+        SecurityCoverageCompleteness::Complete
+    );
+    assert_eq!(exact_bundle.scan.coverage.deferred.len(), 0);
+
+    // Adding a 3rd finding overflows max_findings = 2 and MUST mark the scan Partial.
+    std::fs::write(
+        ws.join("src/vulns.rs"),
+        "let a = std::process::Command::new(\"sh\");\nlet b = builder.danger_accept_invalid_certs(true);\nlet c = eval(user_input);\n",
+    )
+    .unwrap();
+    let overflow_plan = coord
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    let overflow_op = coord
+        .start(
+            &SecurityStartRequest::foreground(overflow_plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(overflow_op.state, SecurityOperationState::Partial);
+    assert_eq!(overflow_op.finding_count, 2);
+    let overflow_bundle = coord
+        .store()
+        .unwrap()
+        .get_bundle(&overflow_op.scan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(overflow_bundle.scan.status, SecurityScanStatus::Partial);
+    assert_eq!(
+        overflow_bundle.scan.coverage.completeness,
+        SecurityCoverageCompleteness::Partial
+    );
+    assert!(
+        overflow_bundle
+            .scan
+            .coverage
+            .deferred
+            .iter()
+            .any(|entry| entry.id == "finding-limit-exceeded"),
+        "expected finding-limit-exceeded deferred entry, got {:?}",
+        overflow_bundle.scan.coverage.deferred
+    );
+}
+
+#[tokio::test]
+async fn stale_plan_tree_digest_detects_modifications_beyond_max_files_and_max_file_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+
+    let mut tail_a = vec![b'a'; 256];
+    std::fs::write(ws.join("src/a.rs"), &tail_a).unwrap();
+    std::fs::write(ws.join("src/b.rs"), "pub fn b() {}\n").unwrap();
+    std::fs::write(ws.join("src/c.rs"), "pub fn c() {}\n").unwrap();
+
+    let coord = coordinator_with_limits(
+        &ws,
+        StaticScanLimits {
+            max_files: 1,
+            max_file_bytes: 64,
+            max_findings: 10,
+        },
+    );
+
+    // 1. Modify bytes past `max_file_bytes` (keeping exact file length) -> must be StalePlan.
+    let plan1 = coord
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    tail_a[200] = b'Z';
+    std::fs::write(ws.join("src/a.rs"), &tail_a).unwrap();
+    let stale_byte_err = coord
+        .start(
+            &SecurityStartRequest::foreground(plan1.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_byte_err, SecurityError::StalePlan { .. }),
+        "edit past max_file_bytes must invalidate plan, got {stale_byte_err:?}"
+    );
+
+    // 2. Re-plan, then modify file #3 (`src/c.rs`, past `max_files = 1`) -> must be StalePlan.
+    let plan2 = coord
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    std::fs::write(ws.join("src/c.rs"), "pub fn c_modified() {}\n").unwrap();
+    let stale_file_err = coord
+        .start(
+            &SecurityStartRequest::foreground(plan2.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_file_err, SecurityError::StalePlan { .. }),
+        "edit to file past max_files must invalidate plan, got {stale_file_err:?}"
+    );
+}
+
+// ============================================================================
+// Blocker 2: Exact `SecretUse.operation` enforcement across all cloud actions
+// ============================================================================
+
+struct CountingCloudBroker {
+    pinned_calls: AtomicUsize,
+}
+
+impl CountingCloudBroker {
+    fn new() -> Self {
+        Self {
+            pinned_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.pinned_calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl HttpCredentialBroker for CountingCloudBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unpinned forbidden".to_owned()))
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        assert_ne!(pinned_addrs, []);
+        self.pinned_calls.fetch_add(1, Ordering::SeqCst);
+        let body = if req.method == "POST" && req.url.ends_with("/scan_configurations") {
+            serde_json::json!({
+                "hid": "cfg_op_1",
+                "scan_input": {
+                    "repo_id": "r1",
+                    "repo_url": "https://github.com/org/repo",
+                    "environment_id": "env1",
+                    "state": "enabled"
+                }
+            })
+        } else if req.url.contains("/scan_configurations/cfg_op_1/stats") {
+            serde_json::json!({ "current_step": "completed", "finished_commits": 1 })
+        } else if req.url.contains("/scan_configurations") {
+            serde_json::json!({
+                "items": [{
+                    "hid": "cfg_op_1",
+                    "scan_input": {
+                        "repo_id": "r1",
+                        "repo_url": "https://github.com/org/repo",
+                        "environment_id": "env1",
+                        "state": "enabled"
+                    }
+                }]
+            })
+        } else if req.url.contains("/scan-findings") {
+            serde_json::json!({ "items": [] })
+        } else {
+            serde_json::json!({})
+        };
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn cloud_actions_reject_cross_operation_and_wildcard_secret_use_grants_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let secret_handle = SecretHandleId::new("cloud-oauth").unwrap();
+    let broker = Arc::new(CountingCloudBroker::new());
+    let mut cloud_cfg = CloudClientConfig::new(secret_handle.clone());
+    cloud_cfg.dns_resolver = Arc::new(StaticCloudDnsResolver::new().with_record(
+        "chatgpt.com",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    ));
+    let client = Arc::new(
+        CloudSecurityClient::new(
+            Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+            cloud_cfg,
+        )
+        .unwrap(),
+    );
+    let tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws).with_cloud_client(client));
+
+    let action_cases = [
+        (
+            "cloud_scans",
+            serde_json::json!({ "action": "cloud_scans" }),
+        ),
+        (
+            "cloud_start",
+            serde_json::json!({
+                "action": "cloud_start",
+                "repository_id": "r1",
+                "repository_url": "https://github.com/org/repo",
+                "environment_id": "env1"
+            }),
+        ),
+        (
+            "cloud_status",
+            serde_json::json!({
+                "action": "cloud_status",
+                "cloud_configuration_id": "cfg_op_1"
+            }),
+        ),
+        (
+            "cloud_pull",
+            serde_json::json!({
+                "action": "cloud_pull",
+                "cloud_configuration_id": "cfg_op_1"
+            }),
+        ),
+    ];
+
+    let all_ops = [
+        "cloud_scans",
+        "cloud_start",
+        "cloud_status",
+        "cloud_pull",
+        "cloud",
+        "*",
+        "",
+        "CLOUD_SCANS",
+    ];
+
+    let grants_for_op = |op: &str| {
+        vec![
+            tree_read_grant(),
+            write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+            CapabilitySpec::NetworkConnect {
+                origin: "https://chatgpt.com".to_owned(),
+                protocol: NetworkProtocol::Https,
+                redirect_policy: RedirectPolicy::DenyAll,
+            },
+            CapabilitySpec::SecretUse {
+                secret_handle: secret_handle.clone(),
+                destination_origin: "https://chatgpt.com".to_owned(),
+                operation: op.to_owned(),
+            },
+        ]
+    };
+
+    for (expected_op, payload) in &action_cases {
+        for granted_op in &all_ops {
+            if granted_op == expected_op {
+                continue;
+            }
+            let err = tool
+                .execute(
+                    invocation_with_grants(payload.clone(), grants_for_op(granted_op)),
+                    tool_context(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "action `{expected_op}` must reject SecretUse operation `{granted_op}`, got {err:?}"
+            );
+        }
+    }
+    assert_eq!(
+        broker.call_count(),
+        0,
+        "denied cross-operation calls must never reach HttpCredentialBroker"
+    );
+
+    // Every action succeeds once granted its exact matching SecretUse operation.
+    for (expected_op, payload) in action_cases {
+        let out = tool
+            .execute(
+                invocation_with_grants(payload, grants_for_op(expected_op)),
+                tool_context(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.details_json["action"], expected_op);
+    }
+    assert!(broker.call_count() >= 4);
+}
+
+// ============================================================================
+// Blocker 3: Accurate `FsWrite` byte-budget enforcement on all mutating actions
+// ============================================================================
+
+#[tokio::test]
+async fn every_mutating_action_rejects_one_byte_and_below_budget_fs_write_grants_fail_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("src/vuln.rs"),
+        "let _ = std::process::Command::new(\"sh\");\n",
+    )
+    .unwrap();
+
+    let secret_handle = SecretHandleId::new("cloud-oauth").unwrap();
+    let broker = Arc::new(CountingCloudBroker::new());
+    let mut cloud_cfg = CloudClientConfig::new(secret_handle.clone());
+    cloud_cfg.dns_resolver = Arc::new(StaticCloudDnsResolver::new().with_record(
+        "chatgpt.com",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    ));
+    let client = Arc::new(
+        CloudSecurityClient::new(
+            Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+            cloud_cfg,
+        )
+        .unwrap(),
+    );
+    let tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws).with_cloud_client(client));
+
+    // Seed a real plan, operation, scan, and finding using full grants so every mutating action
+    // targets genuine persisted records (non-vacuous denial check).
+    let full_grants = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+    ];
+    let plan_out = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                full_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let plan_id = plan_out.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let start_out = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "start", "plan_id": plan_id }),
+                full_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let op_id = start_out.details_json["operation"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scan_id = start_out.details_json["operation"]["scan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let list_out = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "list", "scan_id": scan_id }),
+                vec![tree_read_grant()],
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let finding_id = list_out.details_json["findings"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let sarif_budget = u64::try_from(DEFAULT_MAX_SARIF_JSON_BYTES).unwrap();
+    let mutating_cases = [
+        (
+            "preflight",
+            serde_json::json!({ "action": "preflight" }),
+            DEFAULT_MAX_WRITE_BYTES,
+            false,
+        ),
+        (
+            "start",
+            serde_json::json!({ "action": "start", "plan_id": plan_id }),
+            DEFAULT_MAX_WRITE_BYTES,
+            false,
+        ),
+        (
+            "cancel",
+            serde_json::json!({ "action": "cancel", "operation_id": op_id }),
+            DEFAULT_MAX_WRITE_BYTES,
+            false,
+        ),
+        (
+            "validate",
+            serde_json::json!({
+                "action": "validate",
+                "scan_id": scan_id,
+                "finding_id": finding_id,
+                "validation_status": "validated",
+                "validation_summary": "confirmed"
+            }),
+            DEFAULT_MAX_WRITE_BYTES,
+            false,
+        ),
+        (
+            "cloud_pull",
+            serde_json::json!({
+                "action": "cloud_pull",
+                "cloud_configuration_id": "cfg_op_1"
+            }),
+            DEFAULT_MAX_WRITE_BYTES,
+            true,
+        ),
+        (
+            "export_sarif",
+            serde_json::json!({
+                "action": "export_sarif",
+                "scan_id": scan_id,
+                "output_path": "reports/narrow.sarif"
+            }),
+            sarif_budget,
+            false,
+        ),
+    ];
+
+    for (label, payload, required_budget, needs_cloud) in mutating_cases {
+        // Confirm invocation_capabilities advertises the exact required write budget.
+        let req_caps = tool.invocation_capabilities(&payload).unwrap();
+        assert!(
+            req_caps.iter().any(|cap| matches!(
+                cap,
+                CapabilitySpec::FsWrite {
+                    max_write_bytes: Some(limit),
+                    ..
+                } if *limit == required_budget
+            )),
+            "action `{label}` must declare FsWrite max_write_bytes={required_budget}, got {req_caps:?}"
+        );
+
+        for narrow_bytes in [0_u64, 1_u64, required_budget - 1] {
+            let mut grants = vec![tree_read_grant(), write_grant(Some(narrow_bytes))];
+            if needs_cloud {
+                grants.push(CapabilitySpec::NetworkConnect {
+                    origin: "https://chatgpt.com".to_owned(),
+                    protocol: NetworkProtocol::Https,
+                    redirect_policy: RedirectPolicy::DenyAll,
+                });
+                grants.push(CapabilitySpec::SecretUse {
+                    secret_handle: secret_handle.clone(),
+                    destination_origin: "https://chatgpt.com".to_owned(),
+                    operation: "cloud_pull".to_owned(),
+                });
+            }
+            let err = tool
+                .execute(
+                    invocation_with_grants(payload.clone(), grants),
+                    tool_context(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SdkError::CapabilityDenied(_)),
+                "action `{label}` must reject narrow FsWrite={narrow_bytes} (needs {required_budget}), got {err:?}"
+            );
+        }
+    }
+
+    assert!(!ws.join("reports/narrow.sarif").exists());
+    assert_eq!(broker.call_count(), 0);
+
+    // Read-only inline export_sarif (without output_path) still succeeds with FsRead only.
+    let inline_sarif = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "export_sarif", "scan_id": scan_id }),
+                vec![tree_read_grant()],
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    assert!(inline_sarif.details_json["sarif"].is_string());
+}
+
+#[test]
+fn finding_store_enforces_write_payload_budget_on_oversized_bundles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = FindingStore::open_in_workspace(&ws, None).unwrap();
+
+    let mut bundle = build_sample_bundle("secscan_budget_overflow_01", &ws.to_string_lossy());
+    bundle.report = Some("x".repeat(MAX_STORE_WRITE_BYTES + 1));
+
+    let err = store.put_bundle(&bundle).unwrap_err();
+    assert!(
+        matches!(err, SecurityError::LimitExceeded(_)),
+        "oversized bundle write must fail closed with LimitExceeded, got {err:?}"
+    );
+    assert_eq!(store.list_scans(None).unwrap().len(), 0);
+}
+
+// ============================================================================
+// Blocker 4 + `evidence_ids`: Cloud attribution, domain caps, `put_bundle` checks
+// ============================================================================
+
+struct ScriptedCloudBroker {
+    summary_items: serde_json::Value,
+    details_by_id: BTreeMap<String, serde_json::Value>,
+    detail_fetches: AtomicUsize,
+}
+
+#[async_trait]
+impl HttpCredentialBroker for ScriptedCloudBroker {
+    async fn execute_http(&self, _req: HttpBrokerRequest) -> Result<HttpBrokerResponse, SdkError> {
+        Err(SdkError::CapabilityDenied("unpinned forbidden".to_owned()))
+    }
+
+    async fn execute_http_pinned(
+        &self,
+        req: HttpBrokerRequest,
+        pinned_addrs: &[SocketAddr],
+    ) -> Result<HttpBrokerResponse, SdkError> {
+        assert_ne!(pinned_addrs, []);
+        let body = if req.url.contains("/scan_configurations/cfg_target/stats") {
+            serde_json::json!({ "current_step": "completed", "finished_commits": 2 })
+        } else if req.url.contains("/scan_configurations") {
+            serde_json::json!({
+                "items": [{
+                    "hid": "cfg_target",
+                    "id": "src_cfg_target",
+                    "scan_input": {
+                        "repo_id": "repo_1",
+                        "repo_url": "https://github.com/org/repo",
+                        "environment_id": "env_1",
+                        "state": "enabled"
+                    }
+                }]
+            })
+        } else if let Some((_, raw_id)) = req.url.split_once("/scan-findings/") {
+            self.detail_fetches.fetch_add(1, Ordering::SeqCst);
+            self.details_by_id
+                .get(raw_id)
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}))
+        } else if req.url.contains("/scan-findings") {
+            serde_json::json!({ "items": self.summary_items })
+        } else {
+            serde_json::json!({})
+        };
+
+        Ok(HttpBrokerResponse {
+            status: 200,
+            headers: BTreeMap::new(),
+            body: serde_json::to_vec(&body).unwrap(),
+            final_url: req.url,
+            redirect_count: 0,
+        })
+    }
+}
+
+fn make_cloud_client(broker: Arc<dyn HttpCredentialBroker>) -> CloudSecurityClient {
+    let mut cfg = CloudClientConfig::new(SecretHandleId::new("cloud-oauth").unwrap());
+    cfg.dns_resolver = Arc::new(StaticCloudDnsResolver::new().with_record(
+        "chatgpt.com",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    ));
+    cfg.clock = Arc::new(FixedClock::new(1_766_700_000_000));
+    CloudSecurityClient::new(broker, cfg).unwrap()
+}
+
+#[tokio::test]
+async fn cloud_pull_rejects_missing_or_mismatched_configuration_attribution_and_skips_other_configs()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = FindingStore::open_in_workspace(&ws, None).unwrap();
+
+    // 1. Summary missing `configured_scan_id` must fail closed.
+    let missing_summary_broker = Arc::new(ScriptedCloudBroker {
+        summary_items: serde_json::json!([{ "hid": "cf_unattributed" }]),
+        details_by_id: BTreeMap::new(),
+        detail_fetches: AtomicUsize::new(0),
+    });
+    let err1 =
+        make_cloud_client(Arc::clone(&missing_summary_broker) as Arc<dyn HttpCredentialBroker>)
+            .pull_results(
+                "cfg_target",
+                &ws.to_string_lossy(),
+                None,
+                &store,
+                CloudFencingEpochs::default(),
+            )
+            .await
+            .unwrap_err();
+    assert!(matches!(err1, SecurityError::CloudApi { .. }));
+    assert_eq!(
+        missing_summary_broker.detail_fetches.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(store.list_scans(None).unwrap().len(), 0);
+
+    // 2. Summary matches, but detail omits `configured_scan_id` -> must fail closed.
+    let mut missing_detail_map = BTreeMap::new();
+    missing_detail_map.insert(
+        "cf_no_detail_attr".to_owned(),
+        serde_json::json!({
+            "hid": "cf_no_detail_attr",
+            "commit_analysis": {
+                "title": "SQLi",
+                "relevant_lines": [{ "path": "src/a.rs", "start_line_number": 1 }]
+            }
+        }),
+    );
+    let missing_detail_broker = Arc::new(ScriptedCloudBroker {
+        summary_items: serde_json::json!([{
+            "hid": "cf_no_detail_attr",
+            "configured_scan_id": "cfg_target"
+        }]),
+        details_by_id: missing_detail_map,
+        detail_fetches: AtomicUsize::new(0),
+    });
+    let err2 = make_cloud_client(missing_detail_broker)
+        .pull_results(
+            "cfg_target",
+            &ws.to_string_lossy(),
+            None,
+            &store,
+            CloudFencingEpochs::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, SecurityError::CloudApi { .. }));
+    assert_eq!(store.list_scans(None).unwrap().len(), 0);
+
+    // 3. Summary matches, but detail has mismatched `configured_scan_id` -> must fail closed.
+    let mut mismatch_detail_map = BTreeMap::new();
+    mismatch_detail_map.insert(
+        "cf_spoofed".to_owned(),
+        serde_json::json!({
+            "hid": "cf_spoofed",
+            "configured_scan_id": "cfg_other",
+            "commit_analysis": {
+                "title": "Spoofed finding",
+                "relevant_lines": [{ "path": "src/a.rs", "start_line_number": 1 }]
+            }
+        }),
+    );
+    let mismatch_detail_broker = Arc::new(ScriptedCloudBroker {
+        summary_items: serde_json::json!([{
+            "hid": "cf_spoofed",
+            "configured_scan_id": "cfg_target"
+        }]),
+        details_by_id: mismatch_detail_map,
+        detail_fetches: AtomicUsize::new(0),
+    });
+    let err3 = make_cloud_client(mismatch_detail_broker)
+        .pull_results(
+            "cfg_target",
+            &ws.to_string_lossy(),
+            None,
+            &store,
+            CloudFencingEpochs::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err3, SecurityError::CloudApi { .. }));
+    assert_eq!(store.list_scans(None).unwrap().len(), 0);
+
+    // 4. Summary belonging to another configuration is skipped while source_id match succeeds.
+    let mut valid_detail_map = BTreeMap::new();
+    valid_detail_map.insert(
+        "cf_mine".to_owned(),
+        serde_json::json!({
+            "hid": "cf_mine",
+            "configured_scan_id": "src_cfg_target",
+            "commit_analysis": {
+                "title": "Valid finding",
+                "relevant_lines": [{ "path": "src/a.rs", "start_line_number": 4 }]
+            }
+        }),
+    );
+    let mixed_broker = Arc::new(ScriptedCloudBroker {
+        summary_items: serde_json::json!([
+            { "hid": "cf_other_cfg", "configured_scan_id": "cfg_unrelated" },
+            { "hid": "cf_mine", "configured_scan_id": "src_cfg_target" }
+        ]),
+        details_by_id: valid_detail_map,
+        detail_fetches: AtomicUsize::new(0),
+    });
+    let bundle = make_cloud_client(Arc::clone(&mixed_broker) as Arc<dyn HttpCredentialBroker>)
+        .pull_results(
+            "cfg_target",
+            &ws.to_string_lossy(),
+            None,
+            &store,
+            CloudFencingEpochs::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mixed_broker.detail_fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(bundle.findings.len(), 1);
+    assert_eq!(bundle.findings[0].title, "Valid finding");
+}
+
+#[tokio::test]
+async fn cloud_pull_rejects_findings_exceeding_location_or_evidence_domain_caps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = FindingStore::open_in_workspace(&ws, None).unwrap();
+
+    // 1. 65 relevant_lines exceeds MAX_LOCATIONS_PER_OCCURRENCE (64).
+    let too_many_lines: Vec<serde_json::Value> = (1..=(MAX_LOCATIONS_PER_OCCURRENCE + 1))
+        .map(|idx| {
+            serde_json::json!({
+                "path": format!("src/f{idx}.rs"),
+                "start_line_number": idx
+            })
+        })
+        .collect();
+    let mut lines_map = BTreeMap::new();
+    lines_map.insert(
+        "cf_many_lines".to_owned(),
+        serde_json::json!({
+            "hid": "cf_many_lines",
+            "configured_scan_id": "cfg_target",
+            "commit_analysis": {
+                "title": "Many lines",
+                "relevant_lines": too_many_lines
+            }
+        }),
+    );
+    let err_lines = make_cloud_client(Arc::new(ScriptedCloudBroker {
+        summary_items: serde_json::json!([{
+            "hid": "cf_many_lines",
+            "configured_scan_id": "cfg_target"
+        }]),
+        details_by_id: lines_map,
+        detail_fetches: AtomicUsize::new(0),
+    }))
+    .pull_results(
+        "cfg_target",
+        &ws.to_string_lossy(),
+        None,
+        &store,
+        CloudFencingEpochs::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_lines, SecurityError::LimitExceeded(_)));
+
+    // 2. 65 files_involved exceeds MAX_LOCATIONS_PER_OCCURRENCE (64).
+    let too_many_files: Vec<String> = (1..=(MAX_LOCATIONS_PER_OCCURRENCE + 1))
+        .map(|idx| format!("src/file_{idx}.rs"))
+        .collect();
+    let mut files_map = BTreeMap::new();
+    files_map.insert(
+        "cf_many_files".to_owned(),
+        serde_json::json!({
+            "hid": "cf_many_files",
+            "configured_scan_id": "cfg_target",
+            "commit_analysis": {
+                "title": "Many files",
+                "files_involved": too_many_files
+            }
+        }),
+    );
+    let err_files = make_cloud_client(Arc::new(ScriptedCloudBroker {
+        summary_items: serde_json::json!([{
+            "hid": "cf_many_files",
+            "configured_scan_id": "cfg_target"
+        }]),
+        details_by_id: files_map,
+        detail_fetches: AtomicUsize::new(0),
+    }))
+    .pull_results(
+        "cfg_target",
+        &ws.to_string_lossy(),
+        None,
+        &store,
+        CloudFencingEpochs::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_files, SecurityError::LimitExceeded(_)));
+
+    // 3. 64 relevant_lines + validation_report = 65 evidence items (> MAX_EVIDENCE_PER_FINDING).
+    let exact_64_lines: Vec<serde_json::Value> = (1..=MAX_EVIDENCE_PER_FINDING)
+        .map(|idx| {
+            serde_json::json!({
+                "path": format!("src/ev{idx}.rs"),
+                "start_line_number": idx
+            })
+        })
+        .collect();
+    let mut ev_overflow_map = BTreeMap::new();
+    ev_overflow_map.insert(
+        "cf_ev_overflow".to_owned(),
+        serde_json::json!({
+            "hid": "cf_ev_overflow",
+            "configured_scan_id": "cfg_target",
+            "commit_analysis": {
+                "title": "Evidence overflow",
+                "relevant_lines": exact_64_lines,
+                "validation_report": "Extra validation evidence pushes total to 65"
+            }
+        }),
+    );
+    let err_ev = make_cloud_client(Arc::new(ScriptedCloudBroker {
+        summary_items: serde_json::json!([{
+            "hid": "cf_ev_overflow",
+            "configured_scan_id": "cfg_target"
+        }]),
+        details_by_id: ev_overflow_map,
+        detail_fetches: AtomicUsize::new(0),
+    }))
+    .pull_results(
+        "cfg_target",
+        &ws.to_string_lossy(),
+        None,
+        &store,
+        CloudFencingEpochs::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_ev, SecurityError::LimitExceeded(_)));
+    assert_eq!(store.list_scans(None).unwrap().len(), 0);
+}
+
+#[test]
+fn finding_store_put_bundle_revalidates_caps_and_rejects_dangling_validation_evidence_ids() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = FindingStore::open_in_workspace(&ws, None).unwrap();
+
+    // 1. Dangling validation.evidence_ids must fail closed.
+    let mut dangling_bundle = build_sample_bundle("secscan_dangling_ev_1", &ws.to_string_lossy());
+    dangling_bundle.findings[0].validation.evidence_ids =
+        vec!["sece_nonexistent_validation_ref".to_owned()];
+    let dangling_err = store.put_bundle(&dangling_bundle).unwrap_err();
+    assert!(
+        matches!(dangling_err, SecurityError::InvalidArgument(_)),
+        "dangling validation.evidence_ids must fail closed, got {dangling_err:?}"
+    );
+
+    // 2. Duplicate validation.evidence_ids must fail closed.
+    let mut dup_val_bundle = build_sample_bundle("secscan_dup_val_ev_1", &ws.to_string_lossy());
+    let real_ev_id = dup_val_bundle.findings[0].evidence[0].id.clone();
+    dup_val_bundle.findings[0].validation.evidence_ids =
+        vec![real_ev_id.clone(), real_ev_id.clone()];
+    let dup_err = store.put_bundle(&dup_val_bundle).unwrap_err();
+    assert!(matches!(dup_err, SecurityError::InvalidArgument(_)));
+
+    // 3. Too many locations per occurrence (> 64) must fail closed in put_bundle.
+    let mut loc_cap_bundle = build_sample_bundle("secscan_loc_cap_1", &ws.to_string_lossy());
+    loc_cap_bundle.findings[0].occurrences[0].locations = (1..=(MAX_LOCATIONS_PER_OCCURRENCE + 1))
+        .map(|idx| SecurityLocation {
+            path: format!("src/f{idx}.rs"),
+            start_line: u32::try_from(idx).unwrap(),
+            end_line: None,
+            start_column: None,
+            end_column: None,
+            role: None,
+        })
+        .collect();
+    let loc_err = store.put_bundle(&loc_cap_bundle).unwrap_err();
+    assert!(matches!(loc_err, SecurityError::LimitExceeded(_)));
+
+    // 4. Too many evidence items per finding (> 64) must fail closed in put_bundle.
+    let mut ev_cap_bundle = build_sample_bundle("secscan_ev_cap_1", &ws.to_string_lossy());
+    ev_cap_bundle.findings[0].evidence = (0..=MAX_EVIDENCE_PER_FINDING)
+        .map(|idx| SecurityEvidence {
+            id: format!("sece_item_{idx:04}"),
+            kind: SecurityEvidenceKind::Note,
+            label: format!("note {idx}"),
+            explanation: "detail".to_owned(),
+            location: None,
+            excerpt: None,
+        })
+        .collect();
+    ev_cap_bundle.findings[0].occurrences[0]
+        .evidence_ids
+        .clear();
+    let ev_err = store.put_bundle(&ev_cap_bundle).unwrap_err();
+    assert!(matches!(ev_err, SecurityError::LimitExceeded(_)));
+
+    // 5. Too many occurrences per finding (> 64) must fail closed in put_bundle.
+    let mut occ_cap_bundle = build_sample_bundle("secscan_occ_cap_1", &ws.to_string_lossy());
+    occ_cap_bundle.findings[0].occurrences = (0..=MAX_LOCATIONS_PER_OCCURRENCE)
+        .map(|idx| SecurityOccurrence {
+            id: format!("seco_item_{idx:04}"),
+            locations: vec![SecurityLocation {
+                path: "src/app.rs".to_owned(),
+                start_line: u32::try_from(idx + 1).unwrap(),
+                end_line: None,
+                start_column: None,
+                end_column: None,
+                role: None,
+            }],
+            evidence_ids: Vec::new(),
+        })
+        .collect();
+    let occ_err = store.put_bundle(&occ_cap_bundle).unwrap_err();
+    assert!(matches!(occ_err, SecurityError::LimitExceeded(_)));
+
+    assert_eq!(store.list_scans(None).unwrap().len(), 0);
+
+    // 6. Valid validation.evidence_ids pointing to existing evidence persists cleanly.
+    let mut valid_bundle = build_sample_bundle("secscan_valid_ev_1", &ws.to_string_lossy());
+    valid_bundle.findings[0].validation.status = SecurityValidationStatus::Validated;
+    valid_bundle.findings[0].validation.evidence_ids = vec![real_ev_id.clone()];
+    store.put_bundle(&valid_bundle).unwrap();
+    let loaded = store.get_bundle("secscan_valid_ev_1").unwrap().unwrap();
+    assert_eq!(loaded.findings[0].validation.evidence_ids, vec![real_ev_id]);
+}
+
+// ============================================================================
+// Blocker 5: Handle-confined SARIF writes & controlled SQLite/WAL/SHM confinement
+// ============================================================================
+
+#[tokio::test]
+async fn sarif_export_confines_writes_and_rejects_reserved_metadata_and_symlinked_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("src/app.rs"),
+        "let _ = std::process::Command::new(\"sh\");\n",
+    )
+    .unwrap();
+
+    let tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws));
+    let grants = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+    ];
+    let plan = tool
+        .execute(
+            invocation_with_grants(serde_json::json!({ "action": "preflight" }), grants.clone()),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let plan_id = plan.details_json["plan"]["id"].as_str().unwrap().to_owned();
+    let started = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "start", "plan_id": plan_id }),
+                grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let scan_id = started.details_json["operation"]["scan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Reserved metadata paths (`.oms/...`, `.git/...`) must be rejected by ConfinedRoot.
+    for reserved in [".oms/evil.sarif", ".git/evil.sarif"] {
+        let err = tool
+            .execute(
+                invocation_with_grants(
+                    serde_json::json!({
+                        "action": "export_sarif",
+                        "scan_id": scan_id,
+                        "output_path": reserved
+                    }),
+                    grants.clone(),
+                ),
+                tool_context(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SdkError::CapabilityDenied(_)),
+            "reserved SARIF output path `{reserved}` must fail closed, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. Symlinked parent directory inside workspace must fail closed without writing outside.
+        symlink(&outside, ws.join("linked_dir")).unwrap();
+        let dir_err = tool
+            .execute(
+                invocation_with_grants(
+                    serde_json::json!({
+                        "action": "export_sarif",
+                        "scan_id": scan_id,
+                        "output_path": "linked_dir/report.sarif"
+                    }),
+                    grants.clone(),
+                ),
+                tool_context(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(dir_err, SdkError::CapabilityDenied(_)));
+        assert!(!outside.join("report.sarif").exists());
+
+        // 2. Symlinked leaf inside real workspace directory must fail closed without touching victim.
+        std::fs::create_dir_all(ws.join("reports")).unwrap();
+        let victim = outside.join("victim.sarif");
+        std::fs::write(&victim, "original-untouched").unwrap();
+        symlink(&victim, ws.join("reports/out.sarif")).unwrap();
+        let leaf_err = tool
+            .execute(
+                invocation_with_grants(
+                    serde_json::json!({
+                        "action": "export_sarif",
+                        "scan_id": scan_id,
+                        "output_path": "reports/out.sarif"
+                    }),
+                    grants,
+                ),
+                tool_context(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(leaf_err, SdkError::CapabilityDenied(_)));
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "original-untouched"
+        );
+    }
+}
+
+#[test]
+fn finding_store_controls_private_wal_shm_creation_persists_wal_and_detects_ancestor_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store1 = FindingStore::open_in_workspace(&ws, None).unwrap();
+    let db_path = store1.db_path().to_path_buf();
+    let wal_path = Path::new(&format!("{}-wal", db_path.display())).to_path_buf();
+    let shm_path = Path::new(&format!("{}-shm", db_path.display())).to_path_buf();
+
+    assert!(db_path.exists());
+    assert!(
+        wal_path.exists(),
+        "WAL sidecar must be pre-created and controlled"
+    );
+    assert!(
+        shm_path.exists(),
+        "SHM sidecar must be pre-created and controlled"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir_mode = std::fs::symlink_metadata(db_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            dir_mode, 0o700,
+            "SQLite parent directory must be owner-only 0700"
+        );
+
+        for path in [&db_path, &wal_path, &shm_path] {
+            let file_mode = std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                file_mode,
+                0o600,
+                "SQLite file `{}` must be owner-only 0600",
+                path.display()
+            );
+        }
+    }
+
+    // Concurrent second connection on the same WAL store still opens and reads cleanly.
+    let bundle = build_sample_bundle("secscan_wal_persist_1", &ws.to_string_lossy());
+    store1.put_bundle(&bundle).unwrap();
+    let store2 = FindingStore::open_in_workspace(&ws, None).unwrap();
+    assert_eq!(
+        store2
+            .get_scan("secscan_wal_persist_1")
+            .unwrap()
+            .unwrap()
+            .id,
+        "secscan_wal_persist_1"
+    );
+    drop(store2);
+    drop(store1);
+
+    // PersistWal(1) keeps `-wal` and `-shm` in place across closes so no post-close unlink gap opens.
+    assert!(
+        wal_path.exists(),
+        "PersistWal must keep -wal file across close"
+    );
+    assert!(
+        shm_path.exists(),
+        "PersistWal must keep -shm file across close"
+    );
+
+    // Reopening after close still reads persisted data cleanly.
+    let store3 = FindingStore::open_in_workspace(&ws, None).unwrap();
+    assert_eq!(
+        store3
+            .get_scan("secscan_wal_persist_1")
+            .unwrap()
+            .unwrap()
+            .id,
+        "secscan_wal_persist_1"
+    );
+
+    // Simulate concurrent ancestor replacement while the store handle is open: moving `.oms/security`
+    // and symlinking it to an outside directory must fail closed on the next write.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = tmp.path().join("outside_store");
+        std::fs::create_dir_all(&outside).unwrap();
+        let moved_aside = tmp.path().join("moved_security");
+        let security_dir = ws.join(".oms").join("security");
+        std::fs::rename(&security_dir, &moved_aside).unwrap();
+        symlink(&outside, &security_dir).unwrap();
+
+        let next_bundle = build_sample_bundle("secscan_after_swap_1", &ws.to_string_lossy());
+        let swap_err = store3.put_bundle(&next_bundle).unwrap_err();
+        assert!(
+            matches!(swap_err, SecurityError::PathViolation(_)),
+            "concurrent ancestor symlink swap must fail closed with PathViolation, got {swap_err:?}"
+        );
+        assert!(
+            std::fs::read_dir(&outside).unwrap().next().is_none(),
+            "outside directory must remain untouched after ancestor swap"
+        );
+    }
+}
+
+// ============================================================================
+// Blocker 6: Host cancellation bridging & cooperative async static scanning
+// ============================================================================
+
+#[derive(Debug)]
+struct CancelObservingRunner {
+    started: Arc<Notify>,
+    runner_saw_cancel: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl SecurityScanRunner for CancelObservingRunner {
+    async fn run_scan(
+        &self,
+        _workspace_root: &Path,
+        _plan: &SecurityScanPlan,
+        _scan_id: &str,
+        _created_at: &str,
+        _scrubber: &SecretScrubber,
+        mut cancel: CancelSignal,
+    ) -> Result<StaticScanOutput, SecurityError> {
+        self.started.notify_one();
+        cancel.cancelled().await;
+        self.runner_saw_cancel.store(true, Ordering::SeqCst);
+        Err(SecurityError::Cancelled(
+            "runner observed bridged host cancellation".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn host_cancellation_bridges_into_runner_signal_and_cancels_active_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let started = Arc::new(Notify::new());
+    let runner_saw_cancel = Arc::new(AtomicBool::new(false));
+    let mut cfg = SecurityCoordinatorConfig::new(&ws);
+    cfg.runner = Arc::new(CancelObservingRunner {
+        started: Arc::clone(&started),
+        runner_saw_cancel: Arc::clone(&runner_saw_cancel),
+    });
+    let coordinator = Arc::new(SecurityCoordinator::new_lazy(cfg));
+    let plan = coordinator
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+
+    let (host_cancel_tx, host_cancel_sig) = CancelSignal::channel();
+    let coord_task = Arc::clone(&coordinator);
+    let plan_id = plan.id.clone();
+    let scan_handle = tokio::spawn(async move {
+        coord_task
+            .start(&SecurityStartRequest::foreground(plan_id), host_cancel_sig)
+            .await
+    });
+
+    started.notified().await;
+    // Trigger ONLY host cancellation (do NOT call coordinator.cancel()).
+    let _prev = host_cancel_tx.send_replace(true);
+
+    let snapshot = scan_handle.await.unwrap().unwrap();
+    assert_eq!(snapshot.state, SecurityOperationState::Cancelled);
+    assert!(
+        runner_saw_cancel.load(Ordering::SeqCst),
+        "host external_cancel must bridge directly into runner's CancelSignal"
+    );
+    let persisted = coordinator
+        .store()
+        .unwrap()
+        .get_scan(&snapshot.scan_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.status, SecurityScanStatus::Cancelled);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn confined_static_scan_cooperatively_yields_and_honors_host_cancellation_on_single_thread_runtime()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+
+    // Create enough multi-line files across multiple async scan batches so a synchronous
+    // non-yielding scanner would starve the current_thread executor until full completion.
+    let body = "pub fn safe_line_value() -> u32 { 42 }\n".repeat(120);
+    for idx in 0..240 {
+        std::fs::write(ws.join(format!("src/module_{idx:03}.rs")), &body).unwrap();
+    }
+
+    let tool = Arc::new(SecurityScanTool::new(SecurityScanToolConfig::new(&ws)));
+    let grants = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+    ];
+    let plan_out = tool
+        .execute(
+            invocation_with_grants(serde_json::json!({ "action": "preflight" }), grants.clone()),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let plan_id = plan_out.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (host_cancel_tx, host_cancel_sig) = CancelSignal::channel();
+    let cancel_fired = Arc::new(AtomicBool::new(false));
+    let cancel_fired_task = Arc::clone(&cancel_fired);
+
+    // Trigger host cancellation from a sibling task on the SAME single-threaded Tokio executor.
+    let cancel_task = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        cancel_fired_task.store(true, Ordering::SeqCst);
+        let _prev = host_cancel_tx.send_replace(true);
+    });
+
+    let start_result = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "start", "plan_id": plan_id }),
+                grants,
+            ),
+            tool_context_with_cancel(host_cancel_sig),
+        )
+        .await;
+    cancel_task.await.unwrap();
+    assert!(
+        cancel_fired.load(Ordering::SeqCst),
+        "cancellation task must be able to run cooperatively on current_thread runtime"
+    );
+
+    match start_result {
+        Ok(out) => {
+            assert_eq!(
+                out.details_json["operation"]["state"], "cancelled",
+                "host cancellation must cancel scan instead of completing"
+            );
+            let scan_id = out.details_json["operation"]["scan_id"].as_str().unwrap();
+            let persisted = tool
+                .coordinator()
+                .store()
+                .unwrap()
+                .get_scan(scan_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(persisted.status, SecurityScanStatus::Cancelled);
+        }
+        Err(SdkError::Cancelled(_)) => {
+            // Cancelled during plan freshness verification before execution started — also valid
+            // fail-closed cooperative cancellation.
+        }
+        Err(other) => panic!("expected cancelled scan result, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn confined_static_scan_runner_yields_and_cancels_cooperatively_mid_scan() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+
+    let body = "pub fn benign_item() -> usize { 1 }\n".repeat(200);
+    for idx in 0..160 {
+        std::fs::write(ws.join(format!("src/file_{idx:03}.rs")), &body).unwrap();
+    }
+
+    let coordinator = SecurityCoordinator::new_lazy(SecurityCoordinatorConfig::new(&ws));
+    let plan = coordinator
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+
+    let (cancel_tx, cancel_sig) = CancelSignal::channel();
+    let cancel_task = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        let _prev = cancel_tx.send_replace(true);
+    });
+
+    let runner = ConfinedStaticScanRunner::default();
+    let err = runner
+        .run_scan(
+            &ws,
+            &plan,
+            "secscan_cooperative_cancel_01",
+            "2026-12-26T00:00:00.000Z",
+            &SecretScrubber::new(),
+            cancel_sig,
+        )
+        .await
+        .unwrap_err();
+    cancel_task.await.unwrap();
+
+    assert!(
+        matches!(err, SecurityError::Cancelled(_)),
+        "ConfinedStaticScanRunner must yield and return Cancelled, got {err:?}"
+    );
+}
+
+#[test]
+fn sarif_import_rejects_result_exceeding_max_locations_per_occurrence() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/app.rs"), "fn main() {}\n").unwrap();
+
+    let locations: Vec<serde_json::Value> = (1..=(MAX_LOCATIONS_PER_OCCURRENCE + 1))
+        .map(|line| {
+            serde_json::json!({
+                "physicalLocation": {
+                    "artifactLocation": { "uri": "src/app.rs" },
+                    "region": { "startLine": line }
+                }
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "version": "2.1.0",
+        "runs": [{
+            "tool": { "driver": { "name": "scanner" } },
+            "results": [{
+                "ruleId": "ext.many-locs",
+                "message": { "text": "too many locations" },
+                "locations": locations
+            }]
+        }]
+    });
+
+    let err = oms_tool_security::SarifCodec::import_sarif_2_1(
+        &serde_json::to_vec(&doc).unwrap(),
+        &oms_tool_security::SarifImportOptions::new(&repo),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, SecurityError::LimitExceeded(_)),
+        "SARIF result exceeding MAX_LOCATIONS_PER_OCCURRENCE must fail closed, got {err:?}"
+    );
+}

@@ -1,16 +1,12 @@
-//! Capability grant checks, schema builder, argument parsing helpers, and confined SARIF file
-//! writing for [`crate::tool::SecurityScanTool`] (`CS-34`, `CS-48`, `R13`, `R19`, `B5`).
+//! Capability grant checks, schema builder, argument parsing helpers, and handle-confined SARIF
+//! file writing for [`crate::tool::SecurityScanTool`] (`CS-34`, `CS-48`, `R13`, `R19`, `B5`).
 
-use std::{
-    fs,
-    io::ErrorKind,
-    path::{Component, Path},
-};
+use std::path::Path;
 
 use oms_contracts::{
     CapabilitySpec, NetworkProtocol, RedirectPolicy, SecretHandleId, ToolInvocation,
 };
-use oms_platform_fs_safe::WorkspaceBoundary;
+use oms_platform_fs_safe::{ConfinedRoot, WorkspaceBoundary};
 
 use crate::{
     cloud::{CloudFencingEpochs, CloudLookback, DEFAULT_CLOUD_BASE_URL},
@@ -139,6 +135,7 @@ pub(crate) fn has_fs_write_grant(
     expected_root: &str,
     required_bytes: u64,
 ) -> bool {
+    let min_bytes = required_bytes.max(1);
     granted.iter().any(|cap| match cap {
         CapabilitySpec::FsWrite {
             root_handle,
@@ -149,7 +146,7 @@ pub(crate) fn has_fs_write_grant(
                 && subpath
                     .as_ref()
                     .is_none_or(oms_contracts::RelativeResourcePath::is_root)
-                && max_write_bytes.is_none_or(|limit| limit >= required_bytes)
+                && max_write_bytes.is_none_or(|limit| limit >= min_bytes)
         }
         _ => false,
     })
@@ -178,18 +175,21 @@ pub(crate) fn has_secret_use_grant(
     granted: &[CapabilitySpec],
     expected_handle: &SecretHandleId,
     expected_origin: &str,
+    expected_operation: &str,
 ) -> bool {
-    granted.iter().any(|cap| match cap {
-        CapabilitySpec::SecretUse {
-            secret_handle,
-            destination_origin,
-            ..
-        } => {
-            secret_handle == expected_handle
-                && destination_origin.eq_ignore_ascii_case(expected_origin)
-        }
-        _ => false,
-    })
+    !expected_operation.is_empty()
+        && granted.iter().any(|cap| match cap {
+            CapabilitySpec::SecretUse {
+                secret_handle,
+                destination_origin,
+                operation,
+            } => {
+                secret_handle == expected_handle
+                    && destination_origin.eq_ignore_ascii_case(expected_origin)
+                    && operation == expected_operation
+            }
+            _ => false,
+        })
 }
 
 pub(crate) fn fencing_epochs_from_invocation(invocation: &ToolInvocation) -> CloudFencingEpochs {
@@ -249,6 +249,9 @@ pub(crate) fn parse_lookback_arg(
     }
 }
 
+/// Atomically write SARIF output strictly relative to an open [`ConfinedRoot`] directory handle
+/// (using `openat2`/`openat`/`NtCreateFile` handle-relative parent creation, staging, and rename),
+/// eliminating ambient-path ancestor or leaf symlink TOCTOU windows (`CS-48`).
 pub(crate) fn write_confined_sarif(
     workspace_root: &Path,
     raw_output_path: &str,
@@ -260,61 +263,13 @@ pub(crate) fn write_confined_sarif(
         )));
     };
     let boundary = WorkspaceBoundary::new(workspace_root)?;
-    let canon_ws = boundary.canonical_root().map_or_else(
-        || boundary.as_path().to_path_buf(),
-        std::borrow::Cow::into_owned,
-    );
-    let target = canon_ws.join(&rel_path);
-    let _contained = boundary.resolve(&target)?;
-
-    if let Some(parent) = target.parent() {
-        if let Ok(rel_parent) = parent.strip_prefix(&canon_ws) {
-            let mut cursor = canon_ws.clone();
-            for comp in rel_parent.components() {
-                if let Component::Normal(seg) = comp {
-                    cursor.push(seg);
-                    match fs::symlink_metadata(&cursor) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            return Err(SecurityError::PathViolation(format!(
-                                "SARIF output parent directory `{}` must not be a symlink",
-                                cursor.display()
-                            )));
-                        }
-                        Ok(meta) if !meta.is_dir() => {
-                            return Err(SecurityError::PathViolation(format!(
-                                "SARIF output parent `{}` must be a directory",
-                                cursor.display()
-                            )));
-                        }
-                        Ok(_) => {}
-                        Err(err) if err.kind() == ErrorKind::NotFound => {
-                            fs::create_dir(&cursor)?;
-                        }
-                        Err(err) => return Err(SecurityError::Io(err)),
-                    }
-                }
-            }
-        }
-    }
-
-    match fs::symlink_metadata(&target) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(SecurityError::PathViolation(format!(
-                "SARIF output file `{}` must not be a symlink",
-                target.display()
-            )));
-        }
-        Ok(meta) if !meta.is_file() => {
-            return Err(SecurityError::PathViolation(format!(
-                "SARIF output path `{}` must be a regular file",
-                target.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(SecurityError::Io(err)),
-    }
-
-    oms_platform_user::private::replace_file(&target, content)?;
+    let canon_ws = boundary.canonical_root().ok_or_else(|| {
+        SecurityError::PathViolation(format!(
+            "workspace root `{}` does not exist",
+            workspace_root.display()
+        ))
+    })?;
+    let confined = ConfinedRoot::open(&canon_ws)?;
+    confined.write_file_atomic(&rel_path, content, true, true)?;
     Ok(rel_path)
 }
