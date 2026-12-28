@@ -129,9 +129,9 @@ pub(crate) fn prepare_storage(
 }
 
 struct ReadonlyOmsPin {
-    oms_component: String,
-    oms_abs: PathBuf,
-    oms_confined: ConfinedRoot,
+    component: String,
+    abs_path: PathBuf,
+    confined: ConfinedRoot,
     #[cfg(unix)]
     pinned_ws_id: FileIdentity,
     #[cfg(unix)]
@@ -183,9 +183,9 @@ pub(crate) fn prepare_workspace_storage_readonly(
         (
             pinned.ws_confined,
             Some(ReadonlyOmsPin {
-                oms_component: oms_component.clone(),
-                oms_abs,
-                oms_confined: pinned.oms_confined,
+                component: oms_component.clone(),
+                abs_path: oms_abs,
+                confined: pinned.oms_confined,
                 #[cfg(unix)]
                 pinned_ws_id: pinned.pinned_ws_id,
                 #[cfg(unix)]
@@ -262,13 +262,13 @@ pub(crate) fn prepare_workspace_storage_readonly(
         }));
     };
 
-    let canon_oms = canonicalize(&oms_pin.oms_abs).map_err(|io_err| {
+    let canon_oms = canonicalize(&oms_pin.abs_path).map_err(|io_err| {
         SecurityError::PathViolation(format!(
             "unable to canonicalize `.oms` directory `{}`: {io_err}",
-            oms_pin.oms_abs.display()
+            oms_pin.abs_path.display()
         ))
     })?;
-    if canon_oms != oms_pin.oms_abs || !canon_oms.starts_with(&canon_ws) {
+    if canon_oms != oms_pin.abs_path || !canon_oms.starts_with(&canon_ws) {
         return Err(SecurityError::PathViolation(format!(
             "canonical `.oms` directory `{}` escapes workspace root `{}`",
             canon_oms.display(),
@@ -281,7 +281,7 @@ pub(crate) fn prepare_workspace_storage_readonly(
     let anchor = WorkspaceAnchor {
         canon_ws,
         ws_confined,
-        oms_component: oms_pin.oms_component,
+        oms_component: oms_pin.component,
         rel_parent_steps_ws,
         ws_rel_db_path,
         ws_rel_lock_path,
@@ -297,10 +297,10 @@ pub(crate) fn prepare_workspace_storage_readonly(
     for comp in sub_components {
         target_path.push(comp);
     }
-    verify_db_and_sidecars(&oms_pin.oms_confined, &rel_db_path, Some(&anchor), true)?;
+    verify_db_and_sidecars(&oms_pin.confined, &rel_db_path, Some(&anchor), true)?;
     Ok(Some(PreparedStoragePaths {
         target_path,
-        storage_root: oms_pin.oms_confined,
+        storage_root: oms_pin.confined,
         rel_lock_path: format!("{rel_db_path}{LOCK_FILE_SUFFIX}"),
         rel_db_path,
         create_parents_on_write: false,
