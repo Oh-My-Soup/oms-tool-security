@@ -6,10 +6,11 @@
 //! - `#![forbid(unsafe_code)]` across library and binary targets (`CS-15`, `CS-64`).
 //! - **Fail-closed capability enforcement (`CS-34`, `R13`)**: every [`SecurityScanTool`] action
 //!   rejects empty or insufficient `granted_capabilities` with [`oms_sdk::SdkError::CapabilityDenied`].
-//! - **SQLite WAL hardening (`CS-48`, `CS-49`)**: [`FindingStore`] canonicalizes only verified
-//!   parent directories (supporting OS ancestor symlinks such as macOS `/var -> /private/var`),
-//!   rejects symlinked workspace subdirectories, database files, and `-wal`/`-shm`/`-journal`
-//!   sidecars, and opens SQLite strictly with `SQLITE_OPEN_NOFOLLOW`.
+//! - **Handle-confined SQLite persistence (`CS-48`, `CS-49`)**: [`FindingStore`] executes SQLite
+//!   strictly in memory and persists complete serialized database images atomically through a
+//!   pinned [`oms_platform_fs_safe::ConfinedRoot`] directory handle (zero ambient SQLite opens or
+//!   `-wal`/`-shm` sidecars, macOS `/var -> /private/var` safe, Unix `0o600` private-seed
+//!   preservation, cross-handle ancestor verification, and exact pre-write byte metering).
 //! - **Mandatory `oms-redaction-kernel` scrubbing (`CS-55`)**: every SARIF 2.1.0 export and
 //!   outbound cloud payload passes through [`SecretScrubber`] backed by the Verus-verified
 //!   `oms-redaction-kernel`.
@@ -64,7 +65,9 @@ pub use sarif::{
     MAX_SARIF_RUNS, SARIF_2_1_SCHEMA_URI, SARIF_2_1_VERSION, SarifCodec, SarifExportOptions,
     SarifImportOptions, SarifLimits,
 };
-pub use store::{DEFAULT_STORE_RELATIVE_PATH, FindingFilter, FindingStore, MAX_STORE_WRITE_BYTES};
+pub use store::{
+    DEFAULT_STORE_RELATIVE_PATH, FindingFilter, FindingStore, MAX_STORE_WRITE_BYTES, WriteByteMeter,
+};
 pub use tool::{
     DEFAULT_MAX_WRITE_BYTES, SecurityScanAction, SecurityScanInput, SecurityScanTool,
     SecurityScanToolConfig, ToolLookbackArg, ToolValidationEvidenceArg,

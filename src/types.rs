@@ -156,6 +156,17 @@ pub enum SecurityCoverageCompleteness {
     Unknown,
 }
 
+impl SecurityCoverageCompleteness {
+    /// Canonical lowercase completeness string.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Complete => "complete",
+            Self::Partial => "partial",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 /// Validation state assigned to a [`SecurityFinding`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

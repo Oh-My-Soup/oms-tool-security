@@ -25,7 +25,7 @@ Supported `action` values:
 
 - `#![forbid(unsafe_code)]` across library and binary targets.
 - **Fail-closed capability enforcement**: every action rejects empty or insufficient `granted_capabilities` with `CapabilityDenied`.
-- **SQLite WAL hardening**: `FindingStore` canonicalizes only verified parent directories (preserving macOS `/var -> /private/var` compatibility), rejects symlinked workspace subdirectories, database files, and `-wal`/`-shm`/`-journal` sidecars, and opens SQLite with `SQLITE_OPEN_NOFOLLOW`.
+- **Handle-confined SQLite persistence**: `FindingStore` runs SQLite strictly in memory and persists complete serialized database images atomically through a pinned `ConfinedRoot` directory handle (preserving macOS `/var -> /private/var` compatibility, enforcing Unix `0o600` private-seed permissions, rejecting symlinked workspace subdirectories, database files, and `-wal`/`-shm`/`-journal` sidecars, eliminating ambient SQLite opens and `-wal`/`-shm` sidecars, and metering exact serialized disk bytes against `FsWrite` grants before writing).
 - **Mandatory redaction**: all SARIF 2.1.0 exports and outbound cloud payloads pass through `oms-redaction-kernel`.
 - **Pinned brokered HTTP**: `CloudSecurityClient` resolves DNS once, rejects non-public and SSRF IPv4/IPv6 targets, dispatches exclusively through `HttpCredentialBroker::execute_http_pinned` with `RedirectPolicy::DenyAll`, and fails closed if pinning is unavailable.
 - **Bounded inputs and outputs**: hard caps guard SARIF JSON bytes, finding counts, file counts, per-file read sizes, cloud response sizes, and pagination.

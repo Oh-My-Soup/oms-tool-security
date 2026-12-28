@@ -68,7 +68,10 @@ CREATE INDEX IF NOT EXISTS idx_security_operations_created
 ";
 
 /// Apply idempotent schema migrations inside a transaction.
-pub(crate) fn migrate_schema(conn: &Connection) -> Result<(), SecurityError> {
+///
+/// Returns `Ok(true)` when schema DDL was applied and must be persisted, or `Ok(false)` when the
+/// loaded database is already at [`SCHEMA_VERSION`].
+pub(crate) fn migrate_schema(conn: &Connection) -> Result<bool, SecurityError> {
     let current: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
     if current > SCHEMA_VERSION {
         return Err(SecurityError::Store(format!(
@@ -85,6 +88,7 @@ pub(crate) fn migrate_schema(conn: &Connection) -> Result<(), SecurityError> {
             drop(conn.execute_batch("ROLLBACK;"));
             return Err(SecurityError::from(err));
         }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }

@@ -11,6 +11,7 @@ use oms_platform_fs_safe::{ConfinedRoot, WorkspaceBoundary};
 use crate::{
     cloud::{CloudFencingEpochs, CloudLookback, DEFAULT_CLOUD_BASE_URL},
     error::SecurityError,
+    store::WriteByteMeter,
     tool::{SecurityScanInput, ToolLookbackArg},
     types::{SecurityTargetKind, SecurityTargetRequest, repository_relative_path},
 };
@@ -130,26 +131,55 @@ pub(crate) fn has_fs_read_grant(
     })
 }
 
+/// Resolved `FsWrite` byte ceiling authorized for a workspace root handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GrantedWriteBudget {
+    Denied,
+    Unbounded,
+    Bounded(u64),
+}
+
 pub(crate) fn has_fs_write_grant(
     granted: &[CapabilitySpec],
     expected_root: &str,
     required_bytes: u64,
 ) -> bool {
     let min_bytes = required_bytes.max(1);
-    granted.iter().any(|cap| match cap {
-        CapabilitySpec::FsWrite {
+    match granted_fs_write_limit(granted, expected_root) {
+        GrantedWriteBudget::Denied => false,
+        GrantedWriteBudget::Unbounded => true,
+        GrantedWriteBudget::Bounded(limit) => limit >= min_bytes,
+    }
+}
+
+/// Resolve the highest `FsWrite.max_write_bytes` ceiling authorized on `expected_root`.
+pub(crate) fn granted_fs_write_limit(
+    granted: &[CapabilitySpec],
+    expected_root: &str,
+) -> GrantedWriteBudget {
+    let mut best: Option<u64> = None;
+    for cap in granted {
+        if let CapabilitySpec::FsWrite {
             root_handle,
             subpath,
             max_write_bytes,
-        } => {
-            root_handle.as_str() == expected_root
+        } = cap
+        {
+            if root_handle.as_str() == expected_root
                 && subpath
                     .as_ref()
                     .is_none_or(oms_contracts::RelativeResourcePath::is_root)
-                && max_write_bytes.is_none_or(|limit| limit >= min_bytes)
+            {
+                match max_write_bytes {
+                    None => return GrantedWriteBudget::Unbounded,
+                    Some(limit) => {
+                        best = Some(best.map_or(*limit, |prev| prev.max(*limit)));
+                    }
+                }
+            }
         }
-        _ => false,
-    })
+    }
+    best.map_or(GrantedWriteBudget::Denied, GrantedWriteBudget::Bounded)
 }
 
 pub(crate) fn has_deny_all_network_grant(
@@ -251,11 +281,12 @@ pub(crate) fn parse_lookback_arg(
 
 /// Atomically write SARIF output strictly relative to an open [`ConfinedRoot`] directory handle
 /// (using `openat2`/`openat`/`NtCreateFile` handle-relative parent creation, staging, and rename),
-/// eliminating ambient-path ancestor or leaf symlink TOCTOU windows (`CS-48`).
+/// metering exact output bytes against `meter` before writing (`CS-34`, `CS-48`).
 pub(crate) fn write_confined_sarif(
     workspace_root: &Path,
     raw_output_path: &str,
     content: &[u8],
+    meter: Option<&WriteByteMeter>,
 ) -> Result<String, SecurityError> {
     let Some(rel_path) = repository_relative_path(raw_output_path) else {
         return Err(SecurityError::PathViolation(format!(
@@ -270,6 +301,10 @@ pub(crate) fn write_confined_sarif(
         ))
     })?;
     let confined = ConfinedRoot::open(&canon_ws)?;
+    let byte_len = u64::try_from(content.len()).unwrap_or(u64::MAX);
+    if let Some(active_meter) = meter {
+        active_meter.try_reserve(byte_len, "SARIF export file")?;
+    }
     confined.write_file_atomic(&rel_path, content, true, true)?;
     Ok(rel_path)
 }

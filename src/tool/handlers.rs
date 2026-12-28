@@ -1,5 +1,7 @@
 //! Per-action dispatch handlers for [`crate::tool::SecurityScanTool`].
 
+use std::sync::Arc;
+
 use oms_contracts::ToolInvocation;
 use oms_sdk::ToolExecutionContext;
 
@@ -15,7 +17,8 @@ use crate::{
     cloud::StartCloudScanRequest,
     coordinator::{SecurityPreflightRequest, SecurityStartRequest, ValidationEvidenceInput},
     error::SecurityError,
-    store::FindingFilter,
+    sarif::{SarifCodec, SarifExportOptions},
+    store::{FindingFilter, WriteByteMeter},
     types::{
         DEFAULT_MAX_SARIF_JSON_BYTES, SecurityDispositionStatus, SecuritySeverityLevel,
         SecurityValidationStatus,
@@ -28,20 +31,29 @@ impl SecurityScanTool {
         input: SecurityScanInput,
         invocation: &ToolInvocation,
         ctx: &ToolExecutionContext,
+        write_meter: Option<Arc<WriteByteMeter>>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         match input.action {
-            SecurityScanAction::Preflight => self.handle_preflight(&input),
-            SecurityScanAction::Start => self.handle_start(&input, invocation, ctx).await,
+            SecurityScanAction::Preflight => self.handle_preflight(&input, write_meter.as_deref()),
+            SecurityScanAction::Start => {
+                self.handle_start(&input, invocation, ctx, write_meter)
+                    .await
+            }
             SecurityScanAction::Status => self.handle_status(&input),
-            SecurityScanAction::Cancel => self.handle_cancel(&input),
-            SecurityScanAction::Validate => self.handle_validate(input),
+            SecurityScanAction::Cancel => self.handle_cancel(&input, write_meter.as_deref()),
+            SecurityScanAction::Validate => self.handle_validate(input, write_meter.as_deref()),
             SecurityScanAction::List => self.handle_list(&input),
             SecurityScanAction::Compare => self.handle_compare(&input),
-            SecurityScanAction::ExportSarif => self.handle_export_sarif(&input, invocation),
+            SecurityScanAction::ExportSarif => {
+                self.handle_export_sarif(&input, invocation, write_meter.as_deref())
+            }
             SecurityScanAction::CloudScans => self.handle_cloud_scans(invocation).await,
             SecurityScanAction::CloudStart => self.handle_cloud_start(input, invocation).await,
             SecurityScanAction::CloudStatus => self.handle_cloud_status(&input, invocation).await,
-            SecurityScanAction::CloudPull => self.handle_cloud_pull(&input, invocation).await,
+            SecurityScanAction::CloudPull => {
+                self.handle_cloud_pull(&input, invocation, write_meter.as_deref())
+                    .await
+            }
         }
     }
 
@@ -74,13 +86,17 @@ impl SecurityScanTool {
     fn handle_preflight(
         &self,
         input: &SecurityScanInput,
+        write_meter: Option<&WriteByteMeter>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         let target_req = target_request_from_input(input)?;
-        let plan = self.coordinator.preflight(&SecurityPreflightRequest {
-            target: target_req,
-            knowledge_base_paths: input.knowledge_base_paths.clone().unwrap_or_default(),
-            model: None,
-        })?;
+        let plan = self.coordinator.preflight_metered(
+            &SecurityPreflightRequest {
+                target: target_req,
+                knowledge_base_paths: input.knowledge_base_paths.clone().unwrap_or_default(),
+                model: None,
+            },
+            write_meter,
+        )?;
         let text = format!(
             "Security plan {} is ready. Fingerprint: {}. Start it with action=start and plan_id={}.",
             plan.id, plan.fingerprint, plan.id
@@ -96,9 +112,14 @@ impl SecurityScanTool {
         input: &SecurityScanInput,
         invocation: &ToolInvocation,
         ctx: &ToolExecutionContext,
+        write_meter: Option<Arc<WriteByteMeter>>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         let plan_id = require_non_empty(input.plan_id.as_deref(), "plan_id")?;
-        if let Some(plan) = self.coordinator.store()?.get_plan(plan_id)? {
+        if let Some(plan) = self
+            .coordinator
+            .store_metered(write_meter.as_deref())?
+            .get_plan(plan_id)?
+        {
             if !plan.knowledge_bases.is_empty() {
                 let kb_req = self.required_read_bytes_for(SecurityScanAction::Start, true);
                 if !has_fs_read_grant(
@@ -117,7 +138,10 @@ impl SecurityScanTool {
             plan_id: plan_id.to_owned(),
             background: input.background.unwrap_or(false),
         };
-        let snapshot = self.coordinator.start(&req, ctx.cancel.clone()).await?;
+        let snapshot = self
+            .coordinator
+            .start_metered(&req, ctx.cancel.clone(), write_meter)
+            .await?;
         let text = format!(
             "Security scan {} ({}): {} ({} finding(s)).",
             snapshot.scan_id,
@@ -136,7 +160,7 @@ impl SecurityScanTool {
         input: &SecurityScanInput,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         let op_id = require_non_empty(input.operation_id.as_deref(), "operation_id")?;
-        let snapshot = self.coordinator.status(op_id)?.ok_or_else(|| {
+        let snapshot = self.coordinator.status_readonly(op_id)?.ok_or_else(|| {
             SecurityError::NotFound(format!("unknown security operation `{op_id}`"))
         })?;
         let text = format!(
@@ -154,10 +178,11 @@ impl SecurityScanTool {
     fn handle_cancel(
         &self,
         input: &SecurityScanInput,
+        write_meter: Option<&WriteByteMeter>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         let op_id = require_non_empty(input.operation_id.as_deref(), "operation_id")?;
-        let cancelled = self.coordinator.cancel(op_id)?;
-        let operation = self.coordinator.status(op_id)?;
+        let cancelled = self.coordinator.cancel_metered(op_id, write_meter)?;
+        let operation = self.coordinator.status_readonly(op_id)?;
         let text = if cancelled {
             format!("Cancellation requested for {op_id}.")
         } else {
@@ -176,6 +201,7 @@ impl SecurityScanTool {
     fn handle_validate(
         &self,
         input: SecurityScanInput,
+        write_meter: Option<&WriteByteMeter>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         let scan_id = require_non_empty(input.scan_id.as_deref(), "scan_id")?;
         let finding_id = require_non_empty(input.finding_id.as_deref(), "finding_id")?;
@@ -192,9 +218,14 @@ impl SecurityScanTool {
                 explanation: item.explanation,
             })
             .collect();
-        let updated = self
-            .coordinator
-            .validate_finding(scan_id, finding_id, status, summary, &evidence)?;
+        let updated = self.coordinator.validate_finding_metered(
+            scan_id,
+            finding_id,
+            status,
+            summary,
+            &evidence,
+            write_meter,
+        )?;
         let text = format!(
             "Finding {} validation is now {}.",
             updated.id,
@@ -210,6 +241,7 @@ impl SecurityScanTool {
         &self,
         input: &SecurityScanInput,
     ) -> Result<(String, serde_json::Value), SecurityError> {
+        let store_opt = self.coordinator.store_if_exists()?;
         if let Some(scan_id) = input
             .scan_id
             .as_deref()
@@ -234,14 +266,20 @@ impl SecurityScanTool {
                     .transpose()?,
                 limit: input.limit,
             };
-            let findings = self.coordinator.list_findings(scan_id, &filter)?;
+            let findings = match store_opt {
+                Some(store) => store.list_findings(scan_id, &filter)?,
+                None => Vec::new(),
+            };
             let text = format!("Listed {} finding(s) for scan {scan_id}.", findings.len());
             Ok((
                 text,
                 serde_json::json!({ "action": "list", "scan_id": scan_id, "findings": findings }),
             ))
         } else {
-            let scans = self.coordinator.list_scans(input.limit)?;
+            let scans = match store_opt {
+                Some(store) => store.list_scans(input.limit)?,
+                None => Vec::new(),
+            };
             let text = format!("Listed {} security scan(s).", scans.len());
             Ok((
                 text,
@@ -257,9 +295,13 @@ impl SecurityScanTool {
         let before_id = require_non_empty(input.before_scan_id.as_deref(), "before_scan_id")?;
         let after_id = require_non_empty(input.after_scan_id.as_deref(), "after_scan_id")?;
         let mode = input.compare_mode.as_deref().map_or("lineage", str::trim);
+        let store = self
+            .coordinator
+            .store_if_exists()?
+            .ok_or_else(|| SecurityError::NotFound(format!("unknown before scan `{before_id}`")))?;
         match mode {
             "lineage" => {
-                let report = self.coordinator.compare_lineage(before_id, after_id)?;
+                let report = store.compare_lineage(before_id, after_id)?;
                 let text = format!(
                     "Compared {before_id} -> {after_id}: {} unchanged, {} new, {} resolved.",
                     report.unchanged, report.introduced, report.resolved
@@ -274,7 +316,7 @@ impl SecurityScanTool {
                 ))
             }
             "differential" => {
-                let report = self.coordinator.compare_producers(before_id, after_id)?;
+                let report = store.compare_producers(before_id, after_id)?;
                 let text = format!(
                     "Differential {before_id} vs {after_id}: {} matched (recall {:.2}, precision {:.2}, jaccard {:.2}).",
                     report.matched_finding_count,
@@ -301,9 +343,18 @@ impl SecurityScanTool {
         &self,
         input: &SecurityScanInput,
         invocation: &ToolInvocation,
+        write_meter: Option<&WriteByteMeter>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         let scan_id = require_non_empty(input.scan_id.as_deref(), "scan_id")?;
-        let sarif_json = self.coordinator.export_sarif(scan_id)?;
+        let store = self
+            .coordinator
+            .store_if_exists()?
+            .ok_or_else(|| SecurityError::NotFound(format!("unknown security scan `{scan_id}`")))?;
+        let bundle = store
+            .get_bundle(scan_id)?
+            .ok_or_else(|| SecurityError::NotFound(format!("unknown security scan `{scan_id}`")))?;
+        let opts = SarifExportOptions::with_scrubber(self.coordinator.config().scrubber.clone());
+        let sarif_json = SarifCodec::export_sarif_2_1(&bundle, &opts)?;
         if sarif_json.len() > DEFAULT_MAX_SARIF_JSON_BYTES {
             return Err(SecurityError::LimitExceeded(format!(
                 "exported SARIF length {} exceeds limit {DEFAULT_MAX_SARIF_JSON_BYTES}",
@@ -331,6 +382,7 @@ impl SecurityScanTool {
                 &self.coordinator.config().workspace_root,
                 raw_out,
                 sarif_json.as_bytes(),
+                write_meter,
             )?;
             Some(rel)
         } else {
@@ -457,6 +509,7 @@ impl SecurityScanTool {
         &self,
         input: &SecurityScanInput,
         invocation: &ToolInvocation,
+        write_meter: Option<&WriteByteMeter>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         self.require_cloud_operation_grant(invocation, SecurityScanAction::CloudPull)?;
         let client = self.require_cloud_client()?;
@@ -464,7 +517,7 @@ impl SecurityScanTool {
             input.cloud_configuration_id.as_deref(),
             "cloud_configuration_id",
         )?;
-        let store = self.coordinator.store()?;
+        let store = self.coordinator.store_metered(write_meter)?;
         let repo_root = self
             .coordinator
             .config()
@@ -472,12 +525,13 @@ impl SecurityScanTool {
             .to_string_lossy()
             .into_owned();
         let bundle = client
-            .pull_results(
+            .pull_results_metered(
                 config_id,
                 &repo_root,
                 input.expected_repo_url.as_deref(),
                 store.as_ref(),
                 fencing_epochs_from_invocation(invocation),
+                write_meter,
             )
             .await?;
         let text = format!(

@@ -30,7 +30,7 @@ use crate::{
     error::SecurityError,
     redaction::SecretScrubber,
     sarif::{SarifCodec, SarifExportOptions},
-    store::{FindingFilter, FindingStore},
+    store::{FindingFilter, FindingStore, WriteByteMeter},
     types::{
         SECURITY_WORKFLOW_VERSION, SecurityEvidence, SecurityEvidenceKind, SecurityFinding,
         SecurityKnowledgeBaseRef, SecurityModelRef, SecurityOperationSnapshot,
@@ -241,16 +241,43 @@ impl SecurityCoordinator {
 
     /// Open (or reuse) the backing [`FindingStore`].
     pub fn store(&self) -> Result<Arc<FindingStore>, SecurityError> {
+        self.store_metered(None)
+    }
+
+    /// Open (or reuse) the backing [`FindingStore`], metering any initial schema persistence
+    /// against `meter`.
+    pub(crate) fn store_metered(
+        &self,
+        meter: Option<&WriteByteMeter>,
+    ) -> Result<Arc<FindingStore>, SecurityError> {
         let mut guard = self.lock_store();
         if let Some(existing) = guard.as_ref() {
             return Ok(Arc::clone(existing));
         }
-        let opened = Arc::new(FindingStore::open_in_workspace(
+        let opened = Arc::new(FindingStore::open_in_workspace_metered(
             &self.config.workspace_root,
             self.config.db_path.as_deref(),
+            meter,
         )?);
         *guard = Some(Arc::clone(&opened));
         Ok(opened)
+    }
+
+    /// Reuse an already-open [`FindingStore`] or open an existing, already-migrated on-disk store
+    /// strictly read-only without creating files/directories, running `chmod`, acquiring
+    /// lockfiles, or writing any bytes (used by `FsRead`-only tool actions).
+    pub(crate) fn store_if_exists(&self) -> Result<Option<Arc<FindingStore>>, SecurityError> {
+        {
+            let guard = self.lock_store();
+            if let Some(existing) = guard.as_ref() {
+                return Ok(Some(Arc::clone(existing)));
+            }
+        }
+        let opened = FindingStore::open_in_workspace_readonly(
+            &self.config.workspace_root,
+            self.config.db_path.as_deref(),
+        )?;
+        Ok(opened.map(Arc::new))
     }
 
     /// Run preflight planning: validate target scope, hash knowledge bases, compute deterministic
@@ -259,9 +286,18 @@ impl SecurityCoordinator {
         &self,
         request: &SecurityPreflightRequest,
     ) -> Result<SecurityScanPlan, SecurityError> {
+        self.preflight_metered(request, None)
+    }
+
+    /// Run preflight planning while metering exact SQLite write bytes against `meter`.
+    pub(crate) fn preflight_metered(
+        &self,
+        request: &SecurityPreflightRequest,
+        meter: Option<&WriteByteMeter>,
+    ) -> Result<SecurityScanPlan, SecurityError> {
         let plan = build_plan_for_config(&self.config, request, &CancelSignal::never())?;
-        let store = self.store()?;
-        store.put_plan(&plan)?;
+        let store = self.store_metered(meter)?;
+        store.put_plan_metered(&plan, meter)?;
         Ok(plan)
     }
 
@@ -271,7 +307,18 @@ impl SecurityCoordinator {
         request: &SecurityStartRequest,
         external_cancel: CancelSignal,
     ) -> Result<SecurityOperationSnapshot, SecurityError> {
-        let store = self.store()?;
+        self.start_metered(request, external_cancel, None).await
+    }
+
+    /// Verify plan freshness and start a security scan while metering all store writes (both
+    /// foreground and background) against `write_meter`.
+    pub(crate) async fn start_metered(
+        &self,
+        request: &SecurityStartRequest,
+        external_cancel: CancelSignal,
+        write_meter: Option<Arc<WriteByteMeter>>,
+    ) -> Result<SecurityOperationSnapshot, SecurityError> {
+        let store = self.store_metered(write_meter.as_deref())?;
         let plan = store.get_plan(&request.plan_id)?.ok_or_else(|| {
             SecurityError::NotFound(format!("unknown security scan plan `{}`", request.plan_id))
         })?;
@@ -305,7 +352,9 @@ impl SecurityCoordinator {
             finding_count: 0,
             error: None,
         };
-        store.upsert_operation(&initial_snapshot)?;
+        if request.background {
+            store.upsert_operation_metered(&initial_snapshot, write_meter.as_deref())?;
+        }
 
         let (cancel_tx, mut op_cancel) = CancelSignal::channel();
         if external_cancel.is_cancelled() {
@@ -321,6 +370,7 @@ impl SecurityCoordinator {
             scrubber: self.config.scrubber.clone(),
             clock: Arc::clone(&self.config.clock),
             active_ops: Arc::clone(&self.active_ops),
+            write_meter: write_meter.clone(),
         };
         let initial_task = initial_snapshot.clone();
         let task_future = async move {
@@ -348,12 +398,25 @@ impl SecurityCoordinator {
                 failed.error = Some(format!(
                     "active security operations exceed maximum {MAX_ACTIVE_OPERATIONS}"
                 ));
-                drop(store.upsert_operation(&failed));
+                drop(store.upsert_operation_metered(&failed, write_meter.as_deref()));
                 return Err(SecurityError::LimitExceeded(format!(
                     "active security operations exceed maximum {MAX_ACTIVE_OPERATIONS}"
                 )));
             }
-            let handle = tokio::spawn(task_future);
+            let bg_fallback = initial_snapshot.clone();
+            let bg_clock = Arc::clone(&self.config.clock);
+            let handle = tokio::spawn(async move {
+                match task_future.await {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        let mut failed = bg_fallback;
+                        failed.state = SecurityOperationState::Failed;
+                        failed.updated_at = format_utc_iso8601(bg_clock.now_unix_ms());
+                        failed.error = Some(err.to_string());
+                        failed
+                    }
+                }
+            });
             ops.insert(
                 op_id,
                 ActiveOperation {
@@ -368,14 +431,6 @@ impl SecurityCoordinator {
                 let mut ops = self.lock_ops();
                 prune_finished_operations(&mut ops);
                 if ops.len() >= MAX_ACTIVE_OPERATIONS {
-                    drop(ops);
-                    let mut failed = initial_snapshot;
-                    failed.state = SecurityOperationState::Failed;
-                    failed.updated_at = format_utc_iso8601(self.config.clock.now_unix_ms());
-                    failed.error = Some(format!(
-                        "active security operations exceed maximum {MAX_ACTIVE_OPERATIONS}"
-                    ));
-                    drop(store.upsert_operation(&failed));
                     return Err(SecurityError::LimitExceeded(format!(
                         "active security operations exceed maximum {MAX_ACTIVE_OPERATIONS}"
                     )));
@@ -389,10 +444,10 @@ impl SecurityCoordinator {
                     },
                 );
             }
-            let terminal = task_future.await;
+            let outcome = task_future.await;
             let mut ops = self.lock_ops();
             ops.remove(&op_id);
-            Ok(terminal)
+            outcome
         }
     }
 
@@ -402,13 +457,37 @@ impl SecurityCoordinator {
         &self,
         operation_id: &str,
     ) -> Result<Option<SecurityOperationSnapshot>, SecurityError> {
+        self.status_inner(operation_id, true)
+    }
+
+    /// Read-only status lookup used by `SecurityScanTool` (never writes to disk when the store
+    /// does not yet exist or when recovering a stale operation under an `FsRead`-only grant).
+    pub(crate) fn status_readonly(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<SecurityOperationSnapshot>, SecurityError> {
+        self.status_inner(operation_id, false)
+    }
+
+    fn status_inner(
+        &self,
+        operation_id: &str,
+        allow_persist_recovery: bool,
+    ) -> Result<Option<SecurityOperationSnapshot>, SecurityError> {
         {
             let ops = self.lock_ops();
             if let Some(active) = ops.get(operation_id) {
                 return Ok(Some(active.snapshot.clone()));
             }
         }
-        let store = self.store()?;
+        let store = if allow_persist_recovery {
+            self.store()?
+        } else {
+            let Some(existing) = self.store_if_exists()? else {
+                return Ok(None);
+            };
+            existing
+        };
         let Some(mut persisted) = store.get_operation(operation_id)? else {
             return Ok(None);
         };
@@ -417,13 +496,24 @@ impl SecurityCoordinator {
             persisted.updated_at = format_utc_iso8601(self.config.clock.now_unix_ms());
             persisted.error =
                 Some("security scan operation was interrupted before completion".to_owned());
-            store.upsert_operation(&persisted)?;
+            if allow_persist_recovery {
+                store.upsert_operation(&persisted)?;
+            }
         }
         Ok(Some(persisted))
     }
 
     /// Request cooperative cancellation of an active scan operation.
     pub fn cancel(&self, operation_id: &str) -> Result<bool, SecurityError> {
+        self.cancel_metered(operation_id, None)
+    }
+
+    /// Request cooperative cancellation while metering the persisted status write against `meter`.
+    pub(crate) fn cancel_metered(
+        &self,
+        operation_id: &str,
+        meter: Option<&WriteByteMeter>,
+    ) -> Result<bool, SecurityError> {
         let mut ops = self.lock_ops();
         let Some(active) = ops.get_mut(operation_id) else {
             return Ok(false);
@@ -437,8 +527,8 @@ impl SecurityCoordinator {
         active.snapshot.error = Some("security scan cancelled by caller".to_owned());
         let snapshot = active.snapshot.clone();
         drop(ops);
-        let store = self.store()?;
-        store.upsert_operation(&snapshot)?;
+        let store = self.store_metered(meter)?;
+        store.upsert_operation_metered(&snapshot, meter)?;
         Ok(true)
     }
 
@@ -507,13 +597,26 @@ impl SecurityCoordinator {
         summary: &str,
         evidence_inputs: &[ValidationEvidenceInput],
     ) -> Result<SecurityFinding, SecurityError> {
+        self.validate_finding_metered(scan_id, finding_id, status, summary, evidence_inputs, None)
+    }
+
+    /// Validate a finding and persist supporting evidence while metering exact SQLite write bytes.
+    pub(crate) fn validate_finding_metered(
+        &self,
+        scan_id: &str,
+        finding_id: &str,
+        status: SecurityValidationStatus,
+        summary: &str,
+        evidence_inputs: &[ValidationEvidenceInput],
+        meter: Option<&WriteByteMeter>,
+    ) -> Result<SecurityFinding, SecurityError> {
         let trimmed_summary = summary.trim();
         if trimmed_summary.is_empty() {
             return Err(SecurityError::InvalidArgument(
                 "validation_summary must not be empty".to_owned(),
             ));
         }
-        let store = self.store()?;
+        let store = self.store_metered(meter)?;
         let existing = store.get_finding(scan_id, finding_id)?.ok_or_else(|| {
             SecurityError::NotFound(format!(
                 "unknown security finding `{finding_id}` in scan `{scan_id}`"
@@ -552,7 +655,7 @@ impl SecurityCoordinator {
             evidence_ids,
             validated_at: Some(format_utc_iso8601(self.config.clock.now_unix_ms())),
         };
-        store.update_validation(scan_id, finding_id, validation, &new_evidence)
+        store.update_validation_metered(scan_id, finding_id, validation, &new_evidence, meter)
     }
 
     /// Compare two scans chronologically (`before` -> `after`).

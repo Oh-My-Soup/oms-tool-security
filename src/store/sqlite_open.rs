@@ -1,752 +1,876 @@
-//! Handle-confined SQLite WAL opening with [`oms_platform_fs_safe::ConfinedRoot`], controlled
-//! private pre-creation of `<db>`, `<db>-wal`, and `<db>-shm`, `SQLITE_OPEN_NOFOLLOW`,
-//! `SQLITE_FCNTL_PERSIST_WAL`, `SQLITE_FCNTL_HAS_MOVED` verification, and owner-only permission
-//! hardening (`CS-48`, `CS-49`).
+//! Handle-confined in-memory SQLite storage backed by [`oms_platform_fs_safe::ConfinedRoot`],
+//! depth-1 `.oms` pinning, cross-handle ancestor verification, handle-pinned exclusive lockfiles,
+//! exact serialized byte metering, SHA-256 snapshot change detection, and Unix `0o600`
+//! private-seed atomic commits (`CS-48`, `CS-49`, `CS-37`).
+//!
+//! SQLite itself runs **exclusively** in memory (`Connection::open_in_memory()` +
+//! `deserialize_read_exact` / `serialize`), so SQLite **never** opens any ambient disk pathname or
+//! creates `-wal`/`-shm` sidecar files on Linux, macOS, or Windows. All filesystem reads,
+//! exclusive lockfile acquisition, and atomic database commits execute strictly relative to a
+//! pinned [`ConfinedRoot`] directory handle (`openat2` / `openat` / `NtCreateFile`).
 
 #[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
-    ffi::{OsString, c_int},
+    collections::BTreeMap,
     fs,
-    io::ErrorKind,
-    path::{Component, Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    io::Read,
+    path::{Path, PathBuf},
+    process,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
-use oms_platform_user::{canonicalize, home_dir, private};
-use rusqlite::{Connection, ErrorCode, FileControl, MAIN_DB, OpenFlags};
+use rusqlite::{Connection, MAIN_DB};
+use sha2::{Digest, Sha256};
 
+#[cfg(all(test, unix))]
+use super::sqlite_paths::OpenRaceStage;
+#[cfg(unix)]
+use super::sqlite_paths::{FileIdentity, file_identity, require_regular_or_dir_identity};
+use super::{
+    schema,
+    sqlite_paths::{
+        PreparedStoragePaths, WorkspaceAnchor, prepare_storage, prepare_workspace_storage_readonly,
+        validate_db_filename, verify_cross_handle_db_file, verify_db_and_sidecars,
+        verify_handle_regular_or_missing, verify_workspace_ancestors,
+    },
+    write_meter::WriteByteMeter,
+};
 use crate::error::SecurityError;
 
-/// Maximum duration to retry switching a locked database into `WAL` mode.
-const WAL_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum wait duration when contending on the handle-pinned exclusive store lockfile.
+const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Backoff pause between `PRAGMA journal_mode = WAL` retry attempts.
-const WAL_BUSY_PAUSE: Duration = Duration::from_millis(5);
+/// Initial polling backoff when another writer holds the store lockfile.
+const LOCK_POLL_INITIAL: Duration = Duration::from_millis(2);
 
-/// SQLite companion sidecar suffixes verified alongside the primary database file.
-pub(crate) const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
+/// Maximum polling backoff while waiting for the store lockfile.
+const LOCK_POLL_MAX: Duration = Duration::from_millis(20);
 
-/// WAL/SHM sidecar suffixes pre-created privately before SQLite enables WAL mode.
-const MANAGED_WAL_SIDECARS: &[&str] = &["-wal", "-shm"];
+/// Hard upper bound on serialized SQLite image bytes loaded from disk (`32 MiB`, `CS-37`).
+pub(crate) const HARD_MAX_STORED_DB_BYTES: usize = 32 * 1024 * 1024;
 
-/// Shared system directories whose existing permissions must never be tightened.
-const SHARED_DIRS: [&str; 6] = [
-    "/",
-    "/tmp",
-    "/var/tmp",
-    "/dev/shm",
-    "/private/tmp",
-    "/private/var/tmp",
-];
+/// Hard upper bound on serialized SQLite image bytes as `u64`.
+const HARD_MAX_STORED_DB_BYTES_U64: u64 = 32 * 1024 * 1024;
 
-/// Process-wide guard serializing private file pre-creation so closing a temporary creation
-/// descriptor never disturbs POSIX `fcntl` locks held by concurrent SQLite connections.
-static CREATE_FILE_LOCK: Mutex<()> = Mutex::new(());
+/// Monotonic nonce generator for cross-handle lockfile identity proofs.
+static NEXT_LOCK_NONCE: AtomicU64 = AtomicU64::new(1);
 
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileIdentity {
-    dev: u64,
-    ino: u64,
+/// Weak registry of per-path in-process store locks serializing threads in the same process
+/// without leaking memory after stores are dropped.
+static PROCESS_STORE_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+
+/// Cross-platform snapshot identity of the last loaded or committed serialized SQLite image.
+///
+/// Includes a full SHA-256 content digest because SQLite's `:memory:` pager does not increment
+/// header bytes `24..28` (`pager_incr_changecounter`) and an update can leave both file length
+/// and the 100-byte SQLite header bit-for-bit identical on Windows and Unix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotVersion {
+    file_len: u64,
+    content_sha256: [u8; 32],
+    #[cfg(unix)]
+    file_id: FileIdentity,
 }
 
-struct WorkspaceAnchor {
-    canon_ws: PathBuf,
-    ws_confined: ConfinedRoot,
-    rel_parent_steps: Vec<String>,
-}
-
-/// Pinned directory-handle confinement guard held for the lifetime of a [`crate::store::FindingStore`].
-pub(crate) struct SqliteConfinementGuard {
+/// Pinned handle-confined storage backend for [`crate::store::FindingStore`].
+pub(crate) struct ConfinedStorage {
     target_path: PathBuf,
-    db_name: String,
-    canon_parent: PathBuf,
-    parent_confined: ConfinedRoot,
+    storage_root: ConfinedRoot,
+    rel_db_path: String,
+    rel_lock_path: String,
+    create_parents_on_write: bool,
     workspace_anchor: Option<WorkspaceAnchor>,
+    process_lock: Arc<Mutex<()>>,
     #[cfg(unix)]
-    parent_id: FileIdentity,
-    #[cfg(unix)]
-    db_id: FileIdentity,
-    #[cfg(unix)]
-    wal_id: FileIdentity,
-    #[cfg(unix)]
-    shm_id: FileIdentity,
+    pinned_dir_id: Option<FileIdentity>,
 }
 
-impl SqliteConfinementGuard {
-    /// Re-verify that neither the database file, its `-wal`/`-shm`/`-journal` sidecars, nor any
-    /// confined ancestor directory has been moved or replaced by a symlink since open.
-    pub(crate) fn verify_live(&self, conn: &Connection) -> Result<(), SecurityError> {
-        #[cfg(unix)]
-        verify_connection_not_moved(conn, &self.target_path)?;
-        #[cfg(not(unix))]
-        let _ = conn;
+/// Held while an exclusive handle-pinned lockfile is active on disk.
+///
+/// Dropping this guard unlinks the lockfile strictly relative to the pinned [`ConfinedRoot`]
+/// before releasing the in-process store mutex.
+pub(crate) struct ConfinedLockGuard<'store> {
+    storage: &'store ConfinedStorage,
+    lock_token: Vec<u8>,
+    _process_guard: MutexGuard<'store, ()>,
+}
 
+impl Drop for ConfinedLockGuard<'_> {
+    fn drop(&mut self) {
+        drop(
+            self.storage
+                .storage_root
+                .remove_file(&self.storage.rel_lock_path),
+        );
+    }
+}
+
+/// Bundled metering and ceiling parameters for [`ConfinedStorage::commit_connection_under_lock`].
+pub(crate) struct CommitBudget<'meter> {
+    pub(crate) meter: Option<&'meter WriteByteMeter>,
+    pub(crate) store_max_bytes: u64,
+    pub(crate) total_written: &'meter AtomicU64,
+    pub(crate) last_written: &'meter AtomicU64,
+}
+
+impl ConfinedStorage {
+    fn from_prepared(prepared: PreparedStoragePaths) -> Self {
+        let process_lock = process_lock_for(&prepared.target_path);
+        Self {
+            target_path: prepared.target_path,
+            storage_root: prepared.storage_root,
+            rel_db_path: prepared.rel_db_path,
+            rel_lock_path: prepared.rel_lock_path,
+            create_parents_on_write: prepared.create_parents_on_write,
+            workspace_anchor: prepared.workspace_anchor,
+            process_lock,
+            #[cfg(unix)]
+            pinned_dir_id: prepared.pinned_dir_id,
+        }
+    }
+
+    /// Resolved canonicalized path of the database file for diagnostics and `db_path()`.
+    pub(crate) fn target_path(&self) -> &Path {
+        &self.target_path
+    }
+
+    /// Re-verify workspace ancestors, pinned `.oms` identity, and non-symlink DB/sidecar status
+    /// without writing any bytes.
+    pub(crate) fn verify_confinement(&self) -> Result<(), SecurityError> {
         if let Some(anchor) = &self.workspace_anchor {
-            verify_workspace_ancestors(anchor, &self.canon_parent)?;
+            verify_workspace_ancestors(anchor)?;
         }
-
         #[cfg(unix)]
+        if let (Some(expected_dir_id), Some(anchor)) = (self.pinned_dir_id, &self.workspace_anchor)
         {
-            let current_parent_id = require_regular_or_dir_identity(
-                &self.canon_parent,
+            let current_dir = require_regular_or_dir_identity(
+                &anchor.canon_oms,
                 true,
-                "SQLite parent directory",
+                "SQLite `.oms` directory",
             )?;
-            if current_parent_id != self.parent_id {
+            if current_dir != expected_dir_id {
                 return Err(SecurityError::PathViolation(format!(
-                    "SQLite parent directory `{}` was replaced concurrently",
-                    self.canon_parent.display()
+                    "SQLite `.oms` directory `{}` was replaced concurrently",
+                    anchor.canon_oms.display()
                 )));
             }
         }
+        verify_db_and_sidecars(
+            &self.storage_root,
+            &self.rel_db_path,
+            self.workspace_anchor.as_ref(),
+            false,
+        )
+    }
 
-        verify_handle_regular_or_missing(&self.parent_confined, &self.db_name, true)?;
-        private::check_owner_only(&self.target_path).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "SQLite database `{}` failed owner-only verification: {io_err}",
-                self.target_path.display()
-            ))
-        })?;
-        for suffix in SQLITE_SIDECAR_SUFFIXES {
-            let sidecar_name = format!("{}{suffix}", self.db_name);
-            verify_handle_regular_or_missing(&self.parent_confined, &sidecar_name, false)?;
+    /// Acquire the in-process mutex and handle-pinned exclusive lockfile, proving cross-handle
+    /// directory identity (Linux, macOS, Windows) and metering lockfile bytes against `meter`.
+    pub(crate) fn acquire_exclusive_lock(
+        &self,
+        meter: Option<&WriteByteMeter>,
+        store_max_bytes: u64,
+        total_written: &AtomicU64,
+    ) -> Result<ConfinedLockGuard<'_>, SecurityError> {
+        let process_guard = self
+            .process_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.verify_confinement()?;
+
+        let nonce = NEXT_LOCK_NONCE.fetch_add(1, Ordering::Relaxed);
+        let token = format!("oms-sec-lock:{}:{nonce}\n", process::id()).into_bytes();
+        let token_len = u64::try_from(token.len()).unwrap_or(u64::MAX);
+        if token_len > store_max_bytes {
+            return Err(SecurityError::LimitExceeded(format!(
+                "store lockfile size {token_len} bytes exceeds store write budget {store_max_bytes} bytes"
+            )));
+        }
+        if let Some(active_meter) = meter {
+            active_meter.try_reserve(token_len, "SQLite store lockfile")?;
         }
 
-        #[cfg(unix)]
-        {
-            let cur_db =
-                require_regular_or_dir_identity(&self.target_path, false, "SQLite database file")?;
-            if cur_db != self.db_id {
+        let start = Instant::now();
+        let mut backoff = LOCK_POLL_INITIAL;
+        loop {
+            verify_handle_regular_or_missing(&self.storage_root, &self.rel_lock_path, false)?;
+            match self.storage_root.write_file_atomic(
+                &self.rel_lock_path,
+                &token,
+                self.create_parents_on_write,
+                false,
+            ) {
+                Ok(()) => break,
+                Err(FsSafeError::AlreadyExists { .. })
+                    if start.elapsed() < LOCK_ACQUIRE_TIMEOUT =>
+                {
+                    thread::sleep(backoff);
+                    backoff = (backoff.saturating_mul(2)).min(LOCK_POLL_MAX);
+                }
+                Err(FsSafeError::AlreadyExists { .. }) => {
+                    return Err(SecurityError::TimedOut(format!(
+                        "timed out waiting for exclusive finding store lock `{}`",
+                        self.rel_lock_path
+                    )));
+                }
+                Err(err) => return Err(SecurityError::from(err)),
+            }
+        }
+        total_written.fetch_add(token_len, Ordering::AcqRel);
+
+        let guard = ConfinedLockGuard {
+            storage: self,
+            lock_token: token,
+            _process_guard: process_guard,
+        };
+        self.verify_lock_binding(&guard)?;
+        Ok(guard)
+    }
+
+    /// Verify that the lockfile created inside `storage_root` is the exact same inode and byte
+    /// sequence visible from `ws_confined` (without traversing any symlink/junction on Linux,
+    /// macOS, or Windows).
+    pub(crate) fn verify_lock_binding(
+        &self,
+        guard: &ConfinedLockGuard<'_>,
+    ) -> Result<(), SecurityError> {
+        self.verify_confinement()?;
+        if let Some(anchor) = &self.workspace_anchor {
+            let observed = anchor
+                .ws_confined
+                .read_file_bounded(&anchor.ws_rel_lock_path, 256)?;
+            if observed.truncated || observed.bytes != guard.lock_token {
                 return Err(SecurityError::PathViolation(format!(
-                    "SQLite database file `{}` was replaced concurrently",
-                    self.target_path.display()
+                    "SQLite directory handle diverged from workspace path `{}`",
+                    anchor.ws_rel_lock_path
                 )));
             }
-            for (suffix, expected_id) in [("-wal", self.wal_id), ("-shm", self.shm_id)] {
-                let sidecar_path = sqlite_sidecar_path(&self.target_path, suffix);
-                if let Some(cur_id) = optional_regular_identity(&sidecar_path, "SQLite sidecar")? {
-                    if cur_id != expected_id {
-                        return Err(SecurityError::PathViolation(format!(
-                            "SQLite sidecar `{}` was replaced concurrently",
-                            sidecar_path.display()
-                        )));
-                    }
+            #[cfg(unix)]
+            {
+                let storage_file = self.storage_root.open_file_readonly(&self.rel_lock_path)?;
+                let ws_file = anchor
+                    .ws_confined
+                    .open_file_readonly(&anchor.ws_rel_lock_path)?;
+                if file_identity(&storage_file)? != file_identity(&ws_file)? {
+                    return Err(SecurityError::PathViolation(format!(
+                        "SQLite lockfile inode mismatch for `{}`",
+                        anchor.ws_rel_lock_path
+                    )));
                 }
             }
         }
+        Ok(())
+    }
 
+    /// Reload the in-memory SQLite connection from the pinned [`ConfinedRoot`] whenever the
+    /// on-disk file changed (verified by length + full SHA-256 content digest across all
+    /// platforms, plus Unix inode), or unconditionally when `force_reload` is `true`.
+    pub(crate) fn refresh_connection_if_changed(
+        &self,
+        conn: &mut Connection,
+        cached_version: &mut Option<SnapshotVersion>,
+        max_load_bytes: usize,
+        force_reload: bool,
+    ) -> Result<(), SecurityError> {
+        self.verify_confinement()?;
+        let mut file = match self.storage_root.open_file_readonly(&self.rel_db_path) {
+            Ok(opened) => opened,
+            Err(FsSafeError::NotFound { .. }) => {
+                if force_reload || cached_version.is_some() {
+                    let fresh = open_empty_in_memory_conn()?;
+                    let _migrated = schema::migrate_schema(&fresh)?;
+                    *conn = fresh;
+                    *cached_version = None;
+                }
+                return Ok(());
+            }
+            Err(err) => return Err(SecurityError::from(err)),
+        };
+
+        let meta = file.metadata()?;
+        let file_len = meta.len();
+        let cap_u64 = u64::try_from(max_load_bytes).unwrap_or(u64::MAX);
+        if file_len > cap_u64 {
+            return Err(SecurityError::LimitExceeded(format!(
+                "persisted SQLite database size {file_len} bytes exceeds maximum load ceiling {max_load_bytes} bytes"
+            )));
+        }
+
+        let mut full_bytes = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0).min(65_536));
+        file.by_ref()
+            .take(cap_u64.saturating_add(1))
+            .read_to_end(&mut full_bytes)?;
+        if full_bytes.len() > max_load_bytes {
+            return Err(SecurityError::LimitExceeded(format!(
+                "persisted SQLite database size exceeds maximum load ceiling {max_load_bytes} bytes"
+            )));
+        }
+
+        let content_sha256 = sha256_bytes(&full_bytes);
+        if let Some(anchor) = &self.workspace_anchor {
+            verify_cross_handle_db_file(&file, file_len, &content_sha256, anchor, max_load_bytes)?;
+        }
+
+        let version = build_snapshot_version(file_len, content_sha256, &meta);
+        if !force_reload && cached_version.as_ref() == Some(&version) {
+            return Ok(());
+        }
+
+        if full_bytes.is_empty() {
+            let fresh = open_empty_in_memory_conn()?;
+            let _migrated = schema::migrate_schema(&fresh)?;
+            *conn = fresh;
+            *cached_version = Some(version);
+            return Ok(());
+        }
+
+        let loaded = deserialize_in_memory_conn(&full_bytes)?;
+        *conn = loaded;
+        *cached_version = Some(version);
+        Ok(())
+    }
+
+    /// Serialize `conn`, enforce exact byte budgets BEFORE writing a single byte to disk, and
+    /// commit atomically strictly through the pinned [`ConfinedRoot`] with `0o600` seed
+    /// preservation on Unix.
+    pub(crate) fn commit_connection_under_lock(
+        &self,
+        lock: &ConfinedLockGuard<'_>,
+        conn: &mut Connection,
+        cached_version: &mut Option<SnapshotVersion>,
+        budget: &CommitBudget<'_>,
+    ) -> Result<u64, SecurityError> {
+        self.verify_lock_binding(lock)?;
+        let serialized = conn.serialize(MAIN_DB)?;
+        let db_bytes: &[u8] = &serialized;
+        let byte_len = u64::try_from(db_bytes.len()).unwrap_or(u64::MAX);
+
+        // Enforce finite `FsWrite` capability ceilings first (yielding `CapabilityDenied`) without
+        // advancing the meter if the store cap check below rejects an unbounded grant.
+        if let Some(active_meter) = budget.meter {
+            if let Some(grant_cap) = active_meter.limit() {
+                if active_meter.bytes_written().saturating_add(byte_len) > grant_cap {
+                    active_meter.try_reserve(byte_len, "SQLite database commit")?;
+                }
+            }
+        }
+        let effective_store_cap = budget
+            .meter
+            .and_then(WriteByteMeter::limit)
+            .map_or(budget.store_max_bytes, |grant_cap| {
+                grant_cap.max(budget.store_max_bytes)
+            })
+            .min(HARD_MAX_STORED_DB_BYTES_U64);
+        if byte_len > effective_store_cap {
+            return Err(SecurityError::LimitExceeded(format!(
+                "serialized SQLite database size {byte_len} bytes exceeds store ceiling {effective_store_cap} bytes"
+            )));
+        }
+        if let Some(active_meter) = budget.meter {
+            active_meter.try_reserve(byte_len, "SQLite database commit")?;
+        }
+
+        let content_sha256 = sha256_bytes(db_bytes);
+        self.ensure_private_db_seed()?;
+        self.verify_lock_binding(lock)?;
+        self.storage_root
+            .write_file_atomic(&self.rel_db_path, db_bytes, false, true)?;
+        budget.last_written.store(byte_len, Ordering::Release);
+        budget.total_written.fetch_add(byte_len, Ordering::AcqRel);
+
+        let committed_file = self.storage_root.open_file_readonly(&self.rel_db_path)?;
+        let committed_meta = committed_file.metadata()?;
+        *cached_version = Some(build_snapshot_version(
+            committed_meta.len(),
+            content_sha256,
+            &committed_meta,
+        ));
+        Ok(byte_len)
+    }
+
+    /// Ensure `<db>` exists as a regular `0o600` file inside `storage_root` before writing any
+    /// database payload so `ConfinedRoot::write_file_atomic` preserves `0o600` on every temporary
+    /// staging file before writing a single byte.
+    fn ensure_private_db_seed(&self) -> Result<(), SecurityError> {
+        verify_db_and_sidecars(
+            &self.storage_root,
+            &self.rel_db_path,
+            self.workspace_anchor.as_ref(),
+            false,
+        )?;
+        match self.storage_root.stat_entry(&self.rel_db_path) {
+            Ok(info) if info.kind == EntryKind::File => {}
+            Ok(info) if info.kind == EntryKind::Symlink => {
+                return Err(SecurityError::PathViolation(format!(
+                    "SQLite file `{}` must not be a symlink",
+                    self.rel_db_path
+                )));
+            }
+            Ok(_) => {
+                return Err(SecurityError::PathViolation(format!(
+                    "SQLite file `{}` must be a regular file",
+                    self.rel_db_path
+                )));
+            }
+            Err(FsSafeError::NotFound { .. }) => {
+                match self.storage_root.write_file_atomic(
+                    &self.rel_db_path,
+                    &[],
+                    self.create_parents_on_write,
+                    false,
+                ) {
+                    Ok(()) | Err(FsSafeError::AlreadyExists { .. }) => {}
+                    Err(err) => return Err(SecurityError::from(err)),
+                }
+            }
+            Err(err) => return Err(SecurityError::from(err)),
+        }
+
+        #[cfg(unix)]
+        {
+            let file = self.storage_root.open_file_readonly(&self.rel_db_path)?;
+            let mode = file.metadata()?.permissions().mode() & 0o777;
+            if mode != 0o600 {
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        }
         Ok(())
     }
 }
 
-/// Build the companion sidecar path (`<db>-wal`, `<db>-shm`, `<db>-journal`).
-pub(crate) fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
-    let mut os_path = OsString::from(db_path.as_os_str());
-    os_path.push(suffix);
-    PathBuf::from(os_path)
+/// Result returned by [`open_confined_store`] or [`open_confined_store_readonly`] containing the
+/// handle-confined backend, in-memory SQLite connection, and initial snapshot version.
+pub(crate) struct OpenedConfinedStore {
+    pub(crate) storage: ConfinedStorage,
+    pub(crate) conn: Connection,
+    pub(crate) version: Option<SnapshotVersion>,
+    pub(crate) initial_bytes_written: u64,
 }
 
-/// Validate that `db_path` has a safe final UTF-8 filename component (no traversal, no NUL, no
-/// separators).
-fn validate_db_filename(db_path: &Path) -> Result<String, SecurityError> {
-    let Some(file_name) = db_path.file_name() else {
-        return Err(SecurityError::PathViolation(format!(
-            "SQLite database path `{}` must end with a file name",
-            db_path.display()
-        )));
-    };
-    let Some(name_str) = file_name.to_str() else {
-        return Err(SecurityError::PathViolation(format!(
-            "SQLite database filename `{}` must be valid UTF-8",
-            db_path.display()
-        )));
-    };
-    if name_str.is_empty()
-        || name_str == "."
-        || name_str == ".."
-        || name_str.contains('/')
-        || name_str.contains('\\')
-        || name_str.bytes().any(|byte| byte == 0)
-    {
-        return Err(SecurityError::PathViolation(format!(
-            "SQLite database path `{}` has an invalid file name",
-            db_path.display()
-        )));
-    }
-    Ok(name_str.to_owned())
-}
-
-struct PreparedParent {
-    canon_parent: PathBuf,
-    parent_confined: ConfinedRoot,
-    workspace_anchor: Option<WorkspaceAnchor>,
-}
-
-fn prepare_parent(
+/// Open (or initialize) a handle-confined SQLite store at `db_path` (strictly inside
+/// `workspace_root` when supplied).
+///
+/// SQLite executes solely in memory (`open_in_memory` + `deserialize` / `serialize`) while all
+/// persistence runs strictly relative to a pinned [`ConfinedRoot`] directory handle.
+pub(crate) fn open_confined_store(
     db_path: &Path,
     workspace_root: Option<&Path>,
-) -> Result<PreparedParent, SecurityError> {
-    let parent = db_path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-
-    if let Some(ws_root) = workspace_root {
-        prepare_confined_workspace_parent(db_path, parent, ws_root)
-    } else {
-        prepare_standalone_parent(parent)
+    meter: Option<&WriteByteMeter>,
+    store_max_bytes: u64,
+) -> Result<OpenedConfinedStore, SecurityError> {
+    #[cfg(all(test, unix))]
+    {
+        open_confined_store_inner(db_path, workspace_root, meter, store_max_bytes, None)
+    }
+    #[cfg(not(all(test, unix)))]
+    {
+        open_confined_store_inner(db_path, workspace_root, meter, store_max_bytes)
     }
 }
 
-fn prepare_standalone_parent(parent: &Path) -> Result<PreparedParent, SecurityError> {
-    match fs::symlink_metadata(parent) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let target_meta = fs::metadata(parent)?;
-            if !target_meta.is_dir() {
-                return Err(SecurityError::PathViolation(format!(
-                    "SQLite parent `{}` must be a directory",
-                    parent.display()
-                )));
-            }
-        }
-        Ok(meta) if !meta.is_dir() => {
-            return Err(SecurityError::PathViolation(format!(
-                "SQLite parent `{}` must be a directory",
-                parent.display()
-            )));
-        }
-        Ok(_) => {}
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            private::create_dir_all(parent).map_err(|io_err| {
-                SecurityError::PathViolation(format!(
-                    "failed preparing private SQLite parent `{}`: {io_err}",
-                    parent.display()
-                ))
-            })?;
-        }
-        Err(err) => return Err(SecurityError::Io(err)),
-    }
-
-    let canon_parent = canonicalize(parent).map_err(|io_err| {
-        SecurityError::Store(format!(
-            "unable to canonicalize SQLite parent directory `{}`: {io_err}",
-            parent.display()
-        ))
-    })?;
-    if !is_shared_dir(&canon_parent) {
-        private::check_owner_only(&canon_parent).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "untrusted SQLite parent directory `{}`: {io_err}",
-                canon_parent.display()
-            ))
-        })?;
-        #[cfg(unix)]
-        private::restrict_existing(&canon_parent).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "failed restricting SQLite parent directory `{}`: {io_err}",
-                canon_parent.display()
-            ))
-        })?;
-    }
-    let parent_confined = ConfinedRoot::open(&canon_parent)?;
-    Ok(PreparedParent {
-        canon_parent,
-        parent_confined,
-        workspace_anchor: None,
-    })
-}
-
-fn prepare_confined_workspace_parent(
+/// Open an existing, already-migrated workspace-confined SQLite store strictly read-only.
+///
+/// Never creates directories, tightens permissions (`chmod`), acquires lockfiles, or writes any
+/// bytes to disk. Returns `Ok(None)` when the workspace, parent directory, or database file does
+/// not exist, is 0 bytes, or has `PRAGMA user_version < SCHEMA_VERSION`.
+pub(crate) fn open_confined_store_readonly(
     db_path: &Path,
-    parent: &Path,
     workspace_root: &Path,
-) -> Result<PreparedParent, SecurityError> {
-    ensure_workspace_root_dir(workspace_root)?;
-    let canon_ws = canonicalize(workspace_root).map_err(|io_err| {
-        SecurityError::PathViolation(format!(
-            "unable to canonicalize workspace root `{}`: {io_err}",
-            workspace_root.display()
-        ))
-    })?;
-
-    let rel_parent = parent
-        .strip_prefix(workspace_root)
-        .or_else(|_| parent.strip_prefix(&canon_ws))
-        .map_err(|_| {
-            SecurityError::PathViolation(format!(
-                "SQLite database `{}` escapes workspace root `{}`",
-                db_path.display(),
-                workspace_root.display()
-            ))
-        })?;
-
-    let ws_confined = ConfinedRoot::open(&canon_ws)?;
-    let mut current = canon_ws.clone();
-    let mut rel_steps = Vec::new();
-    let mut rel_accum = String::new();
-
-    for component in rel_parent.components() {
-        match component {
-            Component::CurDir => {}
-            Component::Normal(segment) => {
-                let Some(seg_str) = segment.to_str() else {
-                    return Err(SecurityError::PathViolation(format!(
-                        "SQLite parent path `{}` contains non-UTF-8 component",
-                        db_path.display()
-                    )));
-                };
-                if !rel_accum.is_empty() {
-                    rel_accum.push('/');
-                }
-                rel_accum.push_str(seg_str);
-                current.push(seg_str);
-
-                ensure_confined_private_subdir(&ws_confined, &rel_accum, &current)?;
-                rel_steps.push(rel_accum.clone());
-            }
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(SecurityError::PathViolation(format!(
-                    "SQLite database `{}` contains disallowed path component beneath workspace root",
-                    db_path.display()
-                )));
-            }
-        }
+) -> Result<Option<OpenedConfinedStore>, SecurityError> {
+    let Some(prepared) = prepare_workspace_storage_readonly(db_path, workspace_root)? else {
+        return Ok(None);
+    };
+    let storage = ConfinedStorage::from_prepared(prepared);
+    let mut conn = open_empty_in_memory_conn()?;
+    let mut version = None;
+    storage.refresh_connection_if_changed(
+        &mut conn,
+        &mut version,
+        HARD_MAX_STORED_DB_BYTES,
+        true,
+    )?;
+    if version
+        .as_ref()
+        .is_none_or(|snapshot| snapshot.file_len == 0)
+    {
+        return Ok(None);
     }
 
-    let canon_parent = canonicalize(&current).map_err(|io_err| {
-        SecurityError::PathViolation(format!(
-            "unable to canonicalize verified parent directory `{}`: {io_err}",
-            current.display()
-        ))
-    })?;
-    if !canon_parent.starts_with(&canon_ws) {
-        return Err(SecurityError::PathViolation(format!(
-            "canonical SQLite parent `{}` escapes workspace root `{}`",
-            canon_parent.display(),
-            canon_ws.display()
+    let user_version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if user_version > schema::SCHEMA_VERSION {
+        return Err(SecurityError::Store(format!(
+            "unsupported finding store schema version {user_version} (max supported {})",
+            schema::SCHEMA_VERSION
         )));
     }
-    if !is_shared_dir(&canon_parent) {
-        private::check_owner_only(&canon_parent).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "untrusted SQLite parent directory `{}`: {io_err}",
-                canon_parent.display()
-            ))
-        })?;
+    if user_version < schema::SCHEMA_VERSION {
+        return Ok(None);
     }
 
-    let parent_confined = ConfinedRoot::open(&canon_parent)?;
-    Ok(PreparedParent {
-        canon_parent,
-        parent_confined,
-        workspace_anchor: Some(WorkspaceAnchor {
-            canon_ws,
-            ws_confined,
-            rel_parent_steps: rel_steps,
-        }),
-    })
+    Ok(Some(OpenedConfinedStore {
+        storage,
+        conn,
+        version,
+        initial_bytes_written: 0,
+    }))
 }
 
-fn ensure_confined_private_subdir(
-    ws_confined: &ConfinedRoot,
-    rel_step: &str,
-    abs_dir: &Path,
-) -> Result<(), SecurityError> {
-    match ws_confined.stat_entry(rel_step) {
-        Ok(info) if info.kind == EntryKind::Directory => {
-            private::check_owner_only(abs_dir).map_err(|io_err| {
-                SecurityError::PathViolation(format!(
-                    "untrusted SQLite parent directory `{}`: {io_err}",
-                    abs_dir.display()
-                ))
-            })?;
-            #[cfg(unix)]
-            if !is_shared_dir(abs_dir) {
-                private::restrict_existing(abs_dir).map_err(|io_err| {
-                    SecurityError::PathViolation(format!(
-                        "failed tightening SQLite parent directory `{}`: {io_err}",
-                        abs_dir.display()
-                    ))
-                })?;
-            }
-            Ok(())
-        }
-        Ok(info) if info.kind == EntryKind::Symlink => Err(SecurityError::PathViolation(format!(
-            "SQLite parent directory `{}` must not be a symlink",
-            abs_dir.display()
-        ))),
-        Ok(_) => Err(SecurityError::PathViolation(format!(
-            "SQLite parent `{}` must be a directory",
-            abs_dir.display()
-        ))),
-        Err(FsSafeError::NotFound { .. }) => {
-            private::create_trusted_dir(abs_dir).map_err(|io_err| {
-                SecurityError::PathViolation(format!(
-                    "failed creating private SQLite parent directory `{}`: {io_err}",
-                    abs_dir.display()
-                ))
-            })?;
-            let created = ws_confined.stat_entry(rel_step)?;
-            if created.kind != EntryKind::Directory {
-                return Err(SecurityError::PathViolation(format!(
-                    "SQLite parent `{}` is not a real directory after creation",
-                    abs_dir.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(err) => Err(SecurityError::from(err)),
-    }
-}
-
-fn ensure_workspace_root_dir(ws_root: &Path) -> Result<(), SecurityError> {
-    match fs::symlink_metadata(ws_root) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let target_meta = fs::metadata(ws_root)?;
-            if !target_meta.is_dir() {
-                return Err(SecurityError::PathViolation(format!(
-                    "workspace root `{}` must be a directory",
-                    ws_root.display()
-                )));
-            }
-            Ok(())
-        }
-        Ok(meta) if !meta.is_dir() => Err(SecurityError::PathViolation(format!(
-            "workspace root `{}` must be a directory",
-            ws_root.display()
-        ))),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(ws_root)?;
-            Ok(())
-        }
-        Err(err) => Err(SecurityError::Io(err)),
-    }
-}
-
-fn verify_workspace_ancestors(
-    anchor: &WorkspaceAnchor,
-    expected_parent: &Path,
-) -> Result<(), SecurityError> {
-    let mut expected_abs = anchor.canon_ws.clone();
-    for step in &anchor.rel_parent_steps {
-        let info = anchor.ws_confined.stat_entry(step)?;
-        if info.kind != EntryKind::Directory {
-            return Err(SecurityError::PathViolation(format!(
-                "SQLite workspace ancestor `{step}` is no longer a non-symlink directory"
-            )));
-        }
-    }
-    if let Some(last_step) = anchor.rel_parent_steps.last() {
-        expected_abs.push(last_step);
-    }
-    let current_canon = canonicalize(&expected_abs).map_err(|io_err| {
-        SecurityError::PathViolation(format!(
-            "SQLite parent directory `{}` can no longer be resolved: {io_err}",
-            expected_abs.display()
-        ))
-    })?;
-    if current_canon != expected_parent || !current_canon.starts_with(&anchor.canon_ws) {
-        return Err(SecurityError::PathViolation(format!(
-            "SQLite parent directory `{}` moved or escaped workspace `{}`",
-            current_canon.display(),
-            anchor.canon_ws.display()
-        )));
-    }
-    Ok(())
-}
-
-fn verify_handle_regular_or_missing(
-    parent_confined: &ConfinedRoot,
-    leaf_name: &str,
-    must_exist: bool,
-) -> Result<(), SecurityError> {
-    match parent_confined.stat_entry(leaf_name) {
-        Ok(info) if info.kind == EntryKind::File => Ok(()),
-        Ok(info) if info.kind == EntryKind::Symlink => Err(SecurityError::PathViolation(format!(
-            "SQLite file `{leaf_name}` must not be a symlink"
-        ))),
-        Ok(_) => Err(SecurityError::PathViolation(format!(
-            "SQLite file `{leaf_name}` must be a regular file"
-        ))),
-        Err(FsSafeError::NotFound { .. }) if !must_exist => Ok(()),
-        Err(err) => Err(SecurityError::from(err)),
-    }
-}
-
-fn ensure_private_regular_file(
-    parent_confined: &ConfinedRoot,
-    leaf_name: &str,
-    full_path: &Path,
-) -> Result<(), SecurityError> {
-    verify_handle_regular_or_missing(parent_confined, leaf_name, false)?;
-    match private::create_new_file(full_path) {
-        Ok(file) => {
-            #[cfg(unix)]
-            let created_id = {
-                let meta = file.metadata()?;
-                FileIdentity {
-                    dev: meta.dev(),
-                    ino: meta.ino(),
-                }
-            };
-            drop(file);
-            verify_handle_regular_or_missing(parent_confined, leaf_name, true)?;
-            #[cfg(unix)]
-            {
-                let observed_id = require_regular_or_dir_identity(full_path, false, "SQLite file")?;
-                if observed_id != created_id {
-                    return Err(SecurityError::PathViolation(format!(
-                        "SQLite file `{}` was replaced immediately after creation",
-                        full_path.display()
-                    )));
-                }
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-            verify_handle_regular_or_missing(parent_confined, leaf_name, true)?;
-            private::restrict_existing(full_path).map_err(|restrict_err| {
-                SecurityError::PathViolation(format!(
-                    "failed restricting SQLite file `{}`: {restrict_err}",
-                    full_path.display()
-                ))
-            })?;
-        }
-        Err(err) => {
-            return Err(SecurityError::PathViolation(format!(
-                "failed pre-creating private SQLite file `{}`: {err}",
-                full_path.display()
-            )));
-        }
-    }
-    verify_handle_regular_or_missing(parent_confined, leaf_name, true)?;
-    Ok(())
-}
-
-/// Open (or create) a handle-confined SQLite WAL connection at `db_path` with controlled private
-/// `<db>`, `<db>-wal`, and `<db>-shm` pre-creation, `SQLITE_OPEN_NOFOLLOW`, `PersistWal(1)`,
-/// `HasMoved` verification, and owner-only permissions (`CS-48`, `CS-49`).
-pub(crate) fn open_sqlite_wal(
+fn open_confined_store_inner(
     db_path: &Path,
     workspace_root: Option<&Path>,
-) -> Result<(Connection, PathBuf, SqliteConfinementGuard), SecurityError> {
-    let _create_guard = CREATE_FILE_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-
+    meter: Option<&WriteByteMeter>,
+    store_max_bytes: u64,
+    #[cfg(all(test, unix))] race_hook: Option<&dyn Fn(OpenRaceStage)>,
+) -> Result<OpenedConfinedStore, SecurityError> {
     let db_name = validate_db_filename(db_path)?;
-    let prepared = prepare_parent(db_path, workspace_root)?;
-    let target_path = prepared.canon_parent.join(&db_name);
+    let prepared = prepare_storage(
+        db_path,
+        &db_name,
+        workspace_root,
+        #[cfg(all(test, unix))]
+        race_hook,
+    )?;
+    let storage = ConfinedStorage::from_prepared(prepared);
 
-    #[cfg(unix)]
-    let parent_id =
-        require_regular_or_dir_identity(&prepared.canon_parent, true, "SQLite parent directory")?;
-
-    // Handle-relative inspection of primary file and all sidecars before any creation or open.
-    verify_handle_regular_or_missing(&prepared.parent_confined, &db_name, false)?;
-    for suffix in SQLITE_SIDECAR_SUFFIXES {
-        let sidecar_name = format!("{db_name}{suffix}");
-        verify_handle_regular_or_missing(&prepared.parent_confined, &sidecar_name, false)?;
+    #[cfg(all(test, unix))]
+    if let Some(hook) = race_hook {
+        hook(OpenRaceStage::AfterOmsPinBeforeLock);
     }
 
-    // Control creation of the primary DB and `-wal`/`-shm` sidecars privately (`0600` / owner-only
-    // ACL, `O_CREAT | O_EXCL` / `CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`) before SQLite opens
-    // them so concurrent sidecar symlink planting cannot redirect WAL/SHM writes outside.
-    ensure_private_regular_file(&prepared.parent_confined, &db_name, &target_path)?;
-    for suffix in MANAGED_WAL_SIDECARS {
-        let sidecar_name = format!("{db_name}{suffix}");
-        let sidecar_path = sqlite_sidecar_path(&target_path, suffix);
-        ensure_private_regular_file(&prepared.parent_confined, &sidecar_name, &sidecar_path)?;
-    }
-
-    if let Some(anchor) = &prepared.workspace_anchor {
-        verify_workspace_ancestors(anchor, &prepared.canon_parent)?;
-    }
-    #[cfg(unix)]
-    {
-        let current_parent_id = require_regular_or_dir_identity(
-            &prepared.canon_parent,
-            true,
-            "SQLite parent directory",
-        )?;
-        if current_parent_id != parent_id {
+    // Fast read-only open when an existing non-empty database file is already at SCHEMA_VERSION:
+    // verifies full confinement & cross-handle identity without writing a single byte to disk.
+    storage.verify_confinement()?;
+    let existing_non_empty = match storage.storage_root.stat_entry(&storage.rel_db_path) {
+        Ok(info) if info.kind == EntryKind::File && info.size_bytes.unwrap_or(0) > 0 => true,
+        Ok(info) if info.kind == EntryKind::File => false,
+        Ok(info) if info.kind == EntryKind::Symlink => {
             return Err(SecurityError::PathViolation(format!(
-                "SQLite parent directory `{}` was replaced before open",
-                prepared.canon_parent.display()
+                "SQLite file `{}` must not be a symlink",
+                storage.rel_db_path
             )));
         }
-    }
-
-    #[cfg(unix)]
-    let db_id = require_regular_or_dir_identity(&target_path, false, "SQLite database file")?;
-    #[cfg(unix)]
-    let wal_id = require_regular_or_dir_identity(
-        &sqlite_sidecar_path(&target_path, "-wal"),
-        false,
-        "SQLite WAL sidecar",
-    )?;
-    #[cfg(unix)]
-    let shm_id = require_regular_or_dir_identity(
-        &sqlite_sidecar_path(&target_path, "-shm"),
-        false,
-        "SQLite SHM sidecar",
-    )?;
-
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_CREATE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&target_path, flags).map_err(|err| {
-        if verify_handle_regular_or_missing(&prepared.parent_confined, &db_name, false).is_err() {
-            return SecurityError::PathViolation(format!(
-                "refusing to open symlinked SQLite database `{}`",
-                target_path.display()
-            ));
+        Ok(_) => {
+            return Err(SecurityError::PathViolation(format!(
+                "SQLite file `{}` must be a regular file",
+                storage.rel_db_path
+            )));
         }
-        SecurityError::from(err)
-    })?;
-
-    // Persist WAL/SHM files across connection closes so no post-close window opens for symlink
-    // planting in their place.
-    let mut persist_wal: c_int = 1;
-    conn.file_control(Some(MAIN_DB), FileControl::PersistWal(&mut persist_wal))?;
-
-    let mode = enable_wal(&conn)?;
-    if !mode.eq_ignore_ascii_case("wal") {
-        return Err(SecurityError::Store(format!(
-            "failed to enable SQLite WAL journal mode (observed `{mode}`)"
-        )));
-    }
-    conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
-         PRAGMA foreign_keys = ON;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA temp_store = MEMORY;",
-    )?;
-
-    let guard = SqliteConfinementGuard {
-        target_path: target_path.clone(),
-        db_name,
-        canon_parent: prepared.canon_parent,
-        parent_confined: prepared.parent_confined,
-        workspace_anchor: prepared.workspace_anchor,
-        #[cfg(unix)]
-        parent_id,
-        #[cfg(unix)]
-        db_id,
-        #[cfg(unix)]
-        wal_id,
-        #[cfg(unix)]
-        shm_id,
+        Err(FsSafeError::NotFound { .. }) => false,
+        Err(err) => return Err(SecurityError::from(err)),
     };
 
-    guard.verify_live(&conn)?;
-
-    private::harden_sqlite_db_files(&target_path).map_err(|io_err| {
-        SecurityError::Store(format!(
-            "failed hardening SQLite database permissions for `{}`: {io_err}",
-            target_path.display()
-        ))
-    })?;
-
-    Ok((conn, target_path, guard))
-}
-
-fn enable_wal(conn: &Connection) -> rusqlite::Result<String> {
-    let start = Instant::now();
-    loop {
-        match conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0)) {
-            Err(err) if is_locked(&err) && start.elapsed() < WAL_BUSY_TIMEOUT => {
-                thread::sleep(WAL_BUSY_PAUSE);
-            }
-            switched => return switched,
+    if existing_non_empty {
+        let mut conn = open_empty_in_memory_conn()?;
+        let mut version = None;
+        storage.refresh_connection_if_changed(
+            &mut conn,
+            &mut version,
+            HARD_MAX_STORED_DB_BYTES,
+            false,
+        )?;
+        let needs_migration = schema::migrate_schema(&conn)?;
+        if !needs_migration {
+            return Ok(OpenedConfinedStore {
+                storage,
+                conn,
+                version,
+                initial_bytes_written: 0,
+            });
         }
     }
-}
 
-fn is_locked(err: &rusqlite::Error) -> bool {
-    matches!(
-        err.sqlite_error_code(),
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
-    )
-}
+    // Fresh or unmigrated store: acquire handle-pinned exclusive lockfile, verify cross-handle
+    // binding, reload latest bytes (handling concurrent initializers), migrate schema, meter exact
+    // serialized bytes, and publish atomically through `storage_root`.
+    let total_written = AtomicU64::new(0);
+    let last_written = AtomicU64::new(0);
+    let lock = storage.acquire_exclusive_lock(meter, store_max_bytes, &total_written)?;
 
-fn is_shared_dir(dir: &Path) -> bool {
-    let resolved = canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    resolved
-        .to_str()
-        .is_some_and(|text| SHARED_DIRS.contains(&text))
-        || home_dir().is_some_and(|home| canonicalize(&home).unwrap_or(home) == resolved)
-}
+    #[cfg(all(test, unix))]
+    if let Some(hook) = race_hook {
+        hook(OpenRaceStage::AfterLockBeforeCommit);
+    }
 
-#[cfg(unix)]
-fn verify_connection_not_moved(conn: &Connection, target_path: &Path) -> Result<(), SecurityError> {
-    let mut has_moved: c_int = 0;
-    conn.file_control(Some(MAIN_DB), FileControl::HasMoved(&mut has_moved))?;
-    if has_moved != 0 {
-        return Err(SecurityError::PathViolation(format!(
-            "SQLite database `{}` or an ancestor directory was moved or replaced",
-            target_path.display()
-        )));
+    let mut conn = open_empty_in_memory_conn()?;
+    let mut version = None;
+    let has_existing_bytes = match storage.storage_root.stat_entry(&storage.rel_db_path) {
+        Ok(info) if info.kind == EntryKind::File => info.size_bytes.unwrap_or(0) > 0,
+        Ok(info) if info.kind == EntryKind::Symlink => {
+            return Err(SecurityError::PathViolation(format!(
+                "SQLite file `{}` must not be a symlink",
+                storage.rel_db_path
+            )));
+        }
+        Ok(_) => {
+            return Err(SecurityError::PathViolation(format!(
+                "SQLite file `{}` must be a regular file",
+                storage.rel_db_path
+            )));
+        }
+        Err(FsSafeError::NotFound { .. }) => false,
+        Err(err) => return Err(SecurityError::from(err)),
+    };
+    if has_existing_bytes {
+        storage.refresh_connection_if_changed(
+            &mut conn,
+            &mut version,
+            HARD_MAX_STORED_DB_BYTES,
+            false,
+        )?;
     }
-    Ok(())
-}
 
-#[cfg(unix)]
-fn require_regular_or_dir_identity(
-    path: &Path,
-    expect_dir: bool,
-    label: &str,
-) -> Result<FileIdentity, SecurityError> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        return Err(SecurityError::PathViolation(format!(
-            "{label} `{}` must not be a symlink",
-            path.display()
-        )));
+    let migrated = schema::migrate_schema(&conn)?;
+    if migrated || !has_existing_bytes {
+        let budget = CommitBudget {
+            meter,
+            store_max_bytes,
+            total_written: &total_written,
+            last_written: &last_written,
+        };
+        let _committed =
+            storage.commit_connection_under_lock(&lock, &mut conn, &mut version, &budget)?;
     }
-    if expect_dir && !meta.is_dir() {
-        return Err(SecurityError::PathViolation(format!(
-            "{label} `{}` must be a directory",
-            path.display()
-        )));
-    }
-    if !expect_dir && !meta.is_file() {
-        return Err(SecurityError::PathViolation(format!(
-            "{label} `{}` must be a regular file",
-            path.display()
-        )));
-    }
-    Ok(FileIdentity {
-        dev: meta.dev(),
-        ino: meta.ino(),
+    drop(lock);
+
+    Ok(OpenedConfinedStore {
+        storage,
+        conn,
+        version,
+        initial_bytes_written: total_written.load(Ordering::Acquire),
     })
 }
 
-#[cfg(unix)]
-fn optional_regular_identity(
-    path: &Path,
-    label: &str,
-) -> Result<Option<FileIdentity>, SecurityError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(SecurityError::PathViolation(format!(
-            "{label} `{}` must not be a symlink",
-            path.display()
-        ))),
-        Ok(meta) if !meta.is_file() => Err(SecurityError::PathViolation(format!(
-            "{label} `{}` must be a regular file",
-            path.display()
-        ))),
-        Ok(meta) => Ok(Some(FileIdentity {
+fn open_empty_in_memory_conn() -> Result<Connection, SecurityError> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(
+        "PRAGMA page_size = 4096;
+         PRAGMA auto_vacuum = FULL;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(conn)
+}
+
+fn deserialize_in_memory_conn(bytes: &[u8]) -> Result<Connection, SecurityError> {
+    let mut conn = Connection::open_in_memory()?;
+    conn.deserialize_read_exact(MAIN_DB, bytes, bytes.len(), false)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    Ok(conn)
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn build_snapshot_version(
+    file_len: u64,
+    content_sha256: [u8; 32],
+    meta: &fs::Metadata,
+) -> SnapshotVersion {
+    #[cfg(not(unix))]
+    let _ = meta;
+    SnapshotVersion {
+        file_len,
+        content_sha256,
+        #[cfg(unix)]
+        file_id: FileIdentity {
             dev: meta.dev(),
             ino: meta.ino(),
-        })),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(SecurityError::Io(err)),
+        },
+    }
+}
+
+fn process_lock_for(target_path: &Path) -> Arc<Mutex<()>> {
+    let registry = PROCESS_STORE_LOCKS.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut map = registry.lock().unwrap_or_else(PoisonError::into_inner);
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(target_path).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(()));
+    map.insert(target_path.to_path_buf(), Arc::downgrade(&created));
+    created
+}
+
+#[cfg(test)]
+mod content_digest_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_version_content_sha256_detects_in_memory_mutation_with_identical_len_and_header() {
+        let mut conn = open_empty_in_memory_conn().unwrap();
+        let migrated = schema::migrate_schema(&conn).unwrap();
+        assert!(migrated);
+        let initial_bytes = conn.serialize(MAIN_DB).unwrap().to_vec();
+
+        conn.execute(
+            "INSERT INTO security_plans (id, project_key, fingerprint, created_at, plan_json)
+             VALUES ('secplan_digest_01', 'proj', 'fp', '2026-12-28T00:00:00Z', '{}')",
+            [],
+        )
+        .unwrap();
+        let updated_bytes = conn.serialize(MAIN_DB).unwrap().to_vec();
+
+        // Confirm the :memory: pager keeps file length AND the 100-byte SQLite header identical,
+        // yet SHA-256 content digests strictly diverge (preventing stale reads on Windows).
+        assert_eq!(initial_bytes.len(), updated_bytes.len());
+        assert_eq!(
+            initial_bytes.get(..100),
+            updated_bytes.get(..100),
+            "expected identical 100-byte SQLite header on :memory: pager"
+        );
+        assert_ne!(
+            sha256_bytes(&initial_bytes),
+            sha256_bytes(&updated_bytes),
+            "SHA-256 snapshot digest must change even when length and header bytes stay identical"
+        );
+
+        // Also exercise the Windows (`not(unix)`) cross-handle SHA-256 verifier directly on every
+        // platform so both matching and identical-length/identical-header mismatch paths are
+        // type-checked, linted, and tested everywhere.
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        let db_path = ws.join(".oms/security/findings.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        fs::write(&db_path, &initial_bytes).unwrap();
+        let opened = open_confined_store_readonly(&db_path, &ws)
+            .unwrap()
+            .expect("migrated DB must open read-only");
+        let anchor = opened
+            .storage
+            .workspace_anchor
+            .as_ref()
+            .expect("top-level `.oms` store must carry WorkspaceAnchor");
+        let initial_len = u64::try_from(initial_bytes.len()).unwrap();
+        super::super::sqlite_paths::verify_cross_handle_db_digest(
+            initial_len,
+            &sha256_bytes(&initial_bytes),
+            anchor,
+            HARD_MAX_STORED_DB_BYTES,
+        )
+        .unwrap();
+        let mismatch = super::super::sqlite_paths::verify_cross_handle_db_digest(
+            initial_len,
+            &sha256_bytes(&updated_bytes),
+            anchor,
+            HARD_MAX_STORED_DB_BYTES,
+        )
+        .expect_err("divergent content digest with same len/header must fail closed");
+        assert!(matches!(mismatch, SecurityError::PathViolation(_)));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::tool::DEFAULT_MAX_WRITE_BYTES;
+
+    #[test]
+    fn live_oms_swap_before_pin_fails_closed_in_kernel_without_touching_outside_victim() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        let oms_dir = ws.join(".oms");
+        let security_dir = oms_dir.join("security");
+        fs::create_dir_all(&security_dir).unwrap();
+
+        let outside = tmp.path().join("outside");
+        let outside_sec = outside.join("security");
+        fs::create_dir_all(&outside_sec).unwrap();
+        let victim_db = outside_sec.join("findings.sqlite");
+        fs::write(&victim_db, b"external-victim-untouched").unwrap();
+
+        let moved_oms = tmp.path().join("moved_oms");
+        let db_path = security_dir.join("findings.sqlite");
+
+        let Err(err) = open_confined_store_inner(
+            &db_path,
+            Some(&ws),
+            None,
+            DEFAULT_MAX_WRITE_BYTES,
+            Some(&|stage| {
+                if stage == OpenRaceStage::BeforeOmsPin {
+                    fs::rename(&oms_dir, &moved_oms).unwrap();
+                    symlink(&outside, &oms_dir).unwrap();
+                }
+            }),
+        ) else {
+            panic!("ancestor swap before depth-1 `.oms` pin must fail closed");
+        };
+        assert!(
+            matches!(err, SecurityError::PathViolation(_)),
+            "expected PathViolation, got {err:?}"
+        );
+        assert_eq!(
+            fs::read(&victim_db).unwrap(),
+            b"external-victim-untouched",
+            "outside victim file must remain completely untouched"
+        );
+        let outside_entries: Vec<_> = fs::read_dir(&outside_sec)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            outside_entries,
+            vec!["findings.sqlite".to_owned()],
+            "no lockfile, temp file, or WAL/SHM sidecar may be created outside"
+        );
+    }
+
+    #[test]
+    fn live_nested_security_and_oms_swaps_after_pin_fail_closed_with_zero_outside_writes() {
+        for swap_nested_security in [false, true] {
+            for target_stage in [
+                OpenRaceStage::AfterOmsPinBeforeLock,
+                OpenRaceStage::AfterLockBeforeCommit,
+            ] {
+                let tmp = tempfile::tempdir().unwrap();
+                let ws = tmp.path().join("repo");
+                let oms_dir = ws.join(".oms");
+                let security_dir = oms_dir.join("security");
+                fs::create_dir_all(&security_dir).unwrap();
+
+                let outside = tmp.path().join("outside");
+                fs::create_dir_all(&outside).unwrap();
+                let moved = tmp.path().join("moved_dir");
+                let db_path = security_dir.join("findings.sqlite");
+
+                let Err(err) = open_confined_store_inner(
+                    &db_path,
+                    Some(&ws),
+                    None,
+                    DEFAULT_MAX_WRITE_BYTES,
+                    Some(&|stage| {
+                        if stage == target_stage {
+                            if swap_nested_security {
+                                fs::rename(&security_dir, &moved).unwrap();
+                                symlink(&outside, &security_dir).unwrap();
+                            } else {
+                                fs::rename(&oms_dir, &moved).unwrap();
+                                symlink(&outside, &oms_dir).unwrap();
+                            }
+                        }
+                    }),
+                ) else {
+                    panic!(
+                        "swap (nested={swap_nested_security}) at {target_stage:?} must fail closed"
+                    );
+                };
+                assert!(
+                    matches!(err, SecurityError::PathViolation(_)),
+                    "swap (nested={swap_nested_security}) at {target_stage:?} must return PathViolation, got {err:?}"
+                );
+                assert!(
+                    fs::read_dir(&outside).unwrap().next().is_none(),
+                    "outside directory must remain completely empty after swap (nested={swap_nested_security}) at {target_stage:?}"
+                );
+            }
+        }
     }
 }

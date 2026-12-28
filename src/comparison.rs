@@ -283,8 +283,11 @@ impl FindingComparison {
 
     /// Compare two scans chronologically (`before` -> `after`).
     ///
-    /// Fails closed if `after.scan.status != SecurityScanStatus::Completed` because an incomplete,
-    /// partial, cancelled, or failed scan cannot prove earlier findings were resolved.
+    /// Fails closed unless `after.scan.status == SecurityScanStatus::Completed`,
+    /// `after.scan.coverage.completeness == SecurityCoverageCompleteness::Complete`, and
+    /// `after.scan.coverage.deferred.is_empty()` because an incomplete, partial, unknown-coverage
+    /// (including cloud or SARIF imports), deferred, cancelled, or failed scan cannot prove
+    /// earlier findings were resolved.
     pub fn compare_lineage(
         before: &SecurityScanBundle,
         after: &SecurityScanBundle,
@@ -296,10 +299,18 @@ impl FindingComparison {
                 after.scan.status.as_str()
             )));
         }
-        if after.scan.coverage.completeness == SecurityCoverageCompleteness::Partial {
+        if after.scan.coverage.completeness != SecurityCoverageCompleteness::Complete {
             return Err(SecurityError::InvalidArgument(format!(
-                "lineage comparison requires non-partial coverage; `{}` has partial coverage",
-                after.scan.id
+                "lineage comparison requires complete coverage; `{}` has `{}` coverage",
+                after.scan.id,
+                after.scan.coverage.completeness.as_str()
+            )));
+        }
+        if !after.scan.coverage.deferred.is_empty() {
+            return Err(SecurityError::InvalidArgument(format!(
+                "lineage comparison requires zero deferred coverage; `{}` has {} deferred coverage item(s)",
+                after.scan.id,
+                after.scan.coverage.deferred.len()
             )));
         }
 

@@ -13,7 +13,7 @@ use crate::{
     coordinator::SecurityScanRunner,
     error::SecurityError,
     redaction::SecretScrubber,
-    store::FindingStore,
+    store::{FindingStore, WriteByteMeter},
     types::{
         SECURITY_WORKFLOW_VERSION, SecurityCoverage, SecurityCoverageCompleteness,
         SecurityCoverageDeferred, SecurityOperationSnapshot, SecurityOperationState,
@@ -37,6 +37,7 @@ pub(crate) struct ScanExecutionContext {
     pub(crate) scrubber: SecretScrubber,
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) active_ops: Arc<Mutex<BTreeMap<String, ActiveOperation>>>,
+    pub(crate) write_meter: Option<Arc<WriteByteMeter>>,
 }
 
 /// Aborts the host-cancellation bridge task as soon as scan execution exits or is dropped.
@@ -71,19 +72,16 @@ pub(crate) async fn execute_scan_operation(
     cancel_tx: watch::Sender<bool>,
     op_cancel: &mut CancelSignal,
     external_cancel: CancelSignal,
-) -> SecurityOperationSnapshot {
+) -> Result<SecurityOperationSnapshot, SecurityError> {
     let started_ms = exec_ctx.clock.now_unix_ms();
     let started_at = format_utc_iso8601(started_ms);
     let _cancel_bridge = spawn_cancel_bridge(external_cancel, cancel_tx);
+    let meter = exec_ctx.write_meter.as_deref();
 
-    update_snapshot_state(
-        &mut snapshot,
-        SecurityOperationState::Reviewing,
-        None,
-        &exec_ctx.store,
-        &exec_ctx.active_ops,
-        exec_ctx.clock.as_ref(),
-    );
+    snapshot.state = SecurityOperationState::Reviewing;
+    snapshot.updated_at.clone_from(&started_at);
+    snapshot.error = None;
+    sync_active_op_memory(&snapshot, &exec_ctx.active_ops);
 
     let running_bundle = build_initial_bundle(
         &exec_ctx.plan,
@@ -92,7 +90,15 @@ pub(crate) async fn execute_scan_operation(
         SecurityScanStatus::Running,
         None,
     );
-    if let Err(err) = exec_ctx.store.put_bundle(&running_bundle) {
+    if let Err(err) =
+        exec_ctx
+            .store
+            .commit_scan_and_operation_metered(&running_bundle, &snapshot, meter)
+    {
+        if matches!(err, SecurityError::CapabilityDenied(_)) {
+            prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
+            return Err(err);
+        }
         update_snapshot_state(
             &mut snapshot,
             SecurityOperationState::Failed,
@@ -100,12 +106,13 @@ pub(crate) async fn execute_scan_operation(
             &exec_ctx.store,
             &exec_ctx.active_ops,
             exec_ctx.clock.as_ref(),
+            meter,
         );
-        return snapshot;
+        return Ok(snapshot);
     }
 
     if op_cancel.is_cancelled() {
-        return finalize_cancelled(&exec_ctx, &mut snapshot, &started_at);
+        return Ok(finalize_cancelled(&exec_ctx, &mut snapshot, &started_at));
     }
 
     let runner_cancel = op_cancel.clone();
@@ -166,7 +173,7 @@ pub(crate) async fn execute_scan_operation(
                 scan_status,
                 partial_summary.clone(),
             );
-            bundle.scan.completed_at = Some(completed_at);
+            bundle.scan.completed_at = Some(completed_at.clone());
             bundle.scan.finding_ids = output.findings.iter().map(|item| item.id.clone()).collect();
             if is_partial {
                 bundle.scan.coverage.completeness = SecurityCoverageCompleteness::Partial;
@@ -194,23 +201,25 @@ pub(crate) async fn execute_scan_operation(
                 output.files_scanned
             ));
 
-            match exec_ctx.scrubber.scrub_bundle(&bundle).and_then(|clean| {
-                let count = clean.findings.len();
-                exec_ctx.store.put_bundle(&clean)?;
-                Ok(count)
-            }) {
-                Ok(count) => {
-                    snapshot.finding_count = count;
-                    update_snapshot_state(
-                        &mut snapshot,
-                        op_state,
-                        partial_summary,
-                        &exec_ctx.store,
-                        &exec_ctx.active_ops,
-                        exec_ctx.clock.as_ref(),
-                    );
+            let persisted = exec_ctx.scrubber.scrub_bundle(&bundle).and_then(|clean| {
+                snapshot.finding_count = clean.findings.len();
+                snapshot.state = op_state;
+                snapshot.updated_at.clone_from(&completed_at);
+                snapshot.error = partial_summary;
+                exec_ctx
+                    .store
+                    .commit_scan_and_operation_metered(&clean, &snapshot, meter)?;
+                Ok(())
+            });
+            match persisted {
+                Ok(()) => {
+                    prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
                 }
                 Err(err) => {
+                    if matches!(err, SecurityError::CapabilityDenied(_)) {
+                        prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
+                        return Err(err);
+                    }
                     update_snapshot_state(
                         &mut snapshot,
                         SecurityOperationState::Failed,
@@ -218,12 +227,13 @@ pub(crate) async fn execute_scan_operation(
                         &exec_ctx.store,
                         &exec_ctx.active_ops,
                         exec_ctx.clock.as_ref(),
+                        meter,
                     );
                 }
             }
         }
         Err(SecurityError::Cancelled(_)) => {
-            return finalize_cancelled(&exec_ctx, &mut snapshot, &started_at);
+            return Ok(finalize_cancelled(&exec_ctx, &mut snapshot, &started_at));
         }
         Err(err) => {
             let msg = exec_ctx
@@ -237,20 +247,20 @@ pub(crate) async fn execute_scan_operation(
                 SecurityScanStatus::Failed,
                 Some(msg.clone()),
             );
-            failed_bundle.scan.completed_at = Some(completed_at);
-            drop(exec_ctx.store.put_bundle(&failed_bundle));
-            update_snapshot_state(
-                &mut snapshot,
-                SecurityOperationState::Failed,
-                Some(msg),
-                &exec_ctx.store,
-                &exec_ctx.active_ops,
-                exec_ctx.clock.as_ref(),
-            );
+            failed_bundle.scan.completed_at = Some(completed_at.clone());
+            snapshot.state = SecurityOperationState::Failed;
+            snapshot.updated_at = completed_at;
+            snapshot.error = Some(msg);
+            drop(exec_ctx.store.commit_scan_and_operation_metered(
+                &failed_bundle,
+                &snapshot,
+                meter,
+            ));
+            prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
         }
     }
 
-    snapshot
+    Ok(snapshot)
 }
 
 fn build_initial_bundle(
@@ -332,16 +342,16 @@ fn finalize_cancelled(
         SecurityScanStatus::Cancelled,
         Some("security scan cancelled".to_owned()),
     );
-    cancelled_bundle.scan.completed_at = Some(completed_at);
-    drop(exec_ctx.store.put_bundle(&cancelled_bundle));
-    update_snapshot_state(
+    cancelled_bundle.scan.completed_at = Some(completed_at.clone());
+    snapshot.state = SecurityOperationState::Cancelled;
+    snapshot.updated_at = completed_at;
+    snapshot.error = Some("security scan cancelled".to_owned());
+    drop(exec_ctx.store.commit_scan_and_operation_metered(
+        &cancelled_bundle,
         snapshot,
-        SecurityOperationState::Cancelled,
-        Some("security scan cancelled".to_owned()),
-        &exec_ctx.store,
-        &exec_ctx.active_ops,
-        exec_ctx.clock.as_ref(),
-    );
+        exec_ctx.write_meter.as_deref(),
+    ));
+    prune_active_op(&snapshot.operation_id, &exec_ctx.active_ops);
     snapshot.clone()
 }
 
@@ -352,19 +362,32 @@ fn update_snapshot_state(
     store: &FindingStore,
     active_ops: &Mutex<BTreeMap<String, ActiveOperation>>,
     clock: &dyn Clock,
+    meter: Option<&WriteByteMeter>,
 ) {
     snapshot.state = state;
     snapshot.updated_at = format_utc_iso8601(clock.now_unix_ms());
     snapshot.error = error;
-    drop(store.upsert_operation(snapshot));
-    let mut ops = active_ops.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(store.upsert_operation_metered(snapshot, meter));
     if state.is_terminal() {
-        // Prune terminal entries so `active_ops` stays strictly bounded (`CS-37`) and subsequent
-        // `status`/`wait` calls observe the authoritative persisted SQLite record.
-        ops.remove(&snapshot.operation_id);
-    } else if let Some(active) = ops.get_mut(&snapshot.operation_id) {
+        prune_active_op(&snapshot.operation_id, active_ops);
+    } else {
+        sync_active_op_memory(snapshot, active_ops);
+    }
+}
+
+fn sync_active_op_memory(
+    snapshot: &SecurityOperationSnapshot,
+    active_ops: &Mutex<BTreeMap<String, ActiveOperation>>,
+) {
+    let mut ops = active_ops.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(active) = ops.get_mut(&snapshot.operation_id) {
         active.snapshot = snapshot.clone();
     }
+}
+
+fn prune_active_op(operation_id: &str, active_ops: &Mutex<BTreeMap<String, ActiveOperation>>) {
+    let mut ops = active_ops.lock().unwrap_or_else(PoisonError::into_inner);
+    ops.remove(operation_id);
 }
 
 const fn coverage_mode_for_target(kind: SecurityTargetKind) -> &'static str {

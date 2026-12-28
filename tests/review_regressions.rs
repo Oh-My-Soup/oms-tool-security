@@ -33,14 +33,15 @@ use oms_tool_security::{
     FindingFingerprintInput, FindingStore, MAX_EVIDENCE_PER_FINDING, MAX_LOCATIONS_PER_OCCURRENCE,
     MAX_STORE_WRITE_BYTES, SECURITY_SCAN_TOOL_ID, SecretScrubber, SecurityConfidence,
     SecurityConfidenceLevel, SecurityCoordinator, SecurityCoordinatorConfig, SecurityCoverage,
-    SecurityCoverageCompleteness, SecurityDisposition, SecurityDispositionStatus, SecurityError,
-    SecurityEvidence, SecurityEvidenceKind, SecurityFinding, SecurityLocation, SecurityOccurrence,
+    SecurityCoverageCompleteness, SecurityCoverageDeferred, SecurityDisposition,
+    SecurityDispositionStatus, SecurityError, SecurityEvidence, SecurityEvidenceKind,
+    SecurityFinding, SecurityLocation, SecurityModelRef, SecurityOccurrence,
     SecurityOperationState, SecurityPreflightRequest, SecurityProducer, SecurityProducerKind,
     SecurityProvenance, SecurityScan, SecurityScanBundle, SecurityScanPlan, SecurityScanRunner,
     SecurityScanStatus, SecurityScanTool, SecurityScanToolConfig, SecuritySeverity,
     SecuritySeverityLevel, SecurityStartRequest, SecurityTarget, SecurityTargetKind,
     SecurityTaxonomy, SecurityValidation, SecurityValidationStatus, StaticCloudDnsResolver,
-    StaticScanLimits, StaticScanOutput, WORKSPACE_ROOT_HANDLE, create_evidence_id,
+    StaticScanLimits, StaticScanOutput, WORKSPACE_ROOT_HANDLE, WriteByteMeter, create_evidence_id,
     create_finding_fingerprint, create_finding_id, create_occurrence_id, encode_project_key,
 };
 use tokio::sync::Notify;
@@ -1464,7 +1465,8 @@ async fn sarif_export_confines_writes_and_rejects_reserved_metadata_and_symlinke
 }
 
 #[test]
-fn finding_store_controls_private_wal_shm_creation_persists_wal_and_detects_ancestor_replacement() {
+fn finding_store_persists_atomically_via_confined_handle_without_sidecars_and_detects_ancestor_replacement()
+ {
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("repo");
     std::fs::create_dir_all(&ws).unwrap();
@@ -1473,84 +1475,96 @@ fn finding_store_controls_private_wal_shm_creation_persists_wal_and_detects_ance
     let db_path = store1.db_path().to_path_buf();
     let wal_path = Path::new(&format!("{}-wal", db_path.display())).to_path_buf();
     let shm_path = Path::new(&format!("{}-shm", db_path.display())).to_path_buf();
+    let journal_path = Path::new(&format!("{}-journal", db_path.display())).to_path_buf();
+    let lock_path = Path::new(&format!("{}.lock", db_path.display())).to_path_buf();
 
     assert!(db_path.exists());
+    assert_eq!(
+        store1.journal_mode().unwrap().to_ascii_lowercase(),
+        "memory"
+    );
+    assert!(!wal_path.exists(), "must not create ambient -wal sidecar");
+    assert!(!shm_path.exists(), "must not create ambient -shm sidecar");
     assert!(
-        wal_path.exists(),
-        "WAL sidecar must be pre-created and controlled"
+        !journal_path.exists(),
+        "must not create ambient -journal sidecar"
     );
     assert!(
-        shm_path.exists(),
-        "SHM sidecar must be pre-created and controlled"
+        !lock_path.exists(),
+        "exclusive lockfile must be released after initialization"
     );
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir_mode = std::fs::symlink_metadata(db_path.parent().unwrap())
+        let oms_mode = std::fs::symlink_metadata(ws.join(".oms"))
             .unwrap()
             .permissions()
             .mode()
             & 0o777;
         assert_eq!(
-            dir_mode, 0o700,
-            "SQLite parent directory must be owner-only 0700"
+            oms_mode, 0o700,
+            "SQLite depth-1 `.oms` root directory must be owner-only 0700"
         );
 
-        for path in [&db_path, &wal_path, &shm_path] {
-            let file_mode = std::fs::symlink_metadata(path)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(
-                file_mode,
-                0o600,
-                "SQLite file `{}` must be owner-only 0600",
-                path.display()
-            );
-        }
+        let file_mode = std::fs::symlink_metadata(&db_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            file_mode,
+            0o600,
+            "SQLite file `{}` must preserve owner-only 0600",
+            db_path.display()
+        );
     }
 
-    // Concurrent second connection on the same WAL store still opens and reads cleanly.
-    let bundle = build_sample_bundle("secscan_wal_persist_1", &ws.to_string_lossy());
-    store1.put_bundle(&bundle).unwrap();
+    // Already-open second store handle observes commits made by the first handle, and concurrent
+    // multi-handle writes preserve every scan without lost updates under the handle-pinned lock.
     let store2 = FindingStore::open_in_workspace(&ws, None).unwrap();
+    let bundle1 = build_sample_bundle("secscan_atomic_persist_1", &ws.to_string_lossy());
+    store1.put_bundle(&bundle1).unwrap();
     assert_eq!(
         store2
-            .get_scan("secscan_wal_persist_1")
+            .get_scan("secscan_atomic_persist_1")
             .unwrap()
             .unwrap()
             .id,
-        "secscan_wal_persist_1"
+        "secscan_atomic_persist_1"
     );
+
+    let bundle2 = build_sample_bundle("secscan_atomic_persist_2", &ws.to_string_lossy());
+    store2.put_bundle(&bundle2).unwrap();
+    assert_eq!(store1.list_scans(None).unwrap().len(), 2);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let post_commit_mode = std::fs::symlink_metadata(&db_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            post_commit_mode, 0o600,
+            "atomic commits must preserve 0600 permissions"
+        );
+    }
+    assert!(!wal_path.exists() && !shm_path.exists() && !lock_path.exists());
+
     drop(store2);
     drop(store1);
 
-    // PersistWal(1) keeps `-wal` and `-shm` in place across closes so no post-close unlink gap opens.
-    assert!(
-        wal_path.exists(),
-        "PersistWal must keep -wal file across close"
-    );
-    assert!(
-        shm_path.exists(),
-        "PersistWal must keep -shm file across close"
-    );
-
-    // Reopening after close still reads persisted data cleanly.
+    // Reopening after close reads both persisted scans cleanly.
     let store3 = FindingStore::open_in_workspace(&ws, None).unwrap();
-    assert_eq!(
-        store3
-            .get_scan("secscan_wal_persist_1")
-            .unwrap()
-            .unwrap()
-            .id,
-        "secscan_wal_persist_1"
-    );
+    assert_eq!(store3.list_scans(None).unwrap().len(), 2);
 
     // Simulate concurrent ancestor replacement while the store handle is open: moving `.oms/security`
-    // and symlinking it to an outside directory must fail closed on the next write.
+    // and symlinking it to an outside directory must fail closed on the next write without writing
+    // a single byte outside.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -1813,4 +1827,1040 @@ fn sarif_import_rejects_result_exceeding_max_locations_per_occurrence() {
         matches!(err, SecurityError::LimitExceeded(_)),
         "SARIF result exceeding MAX_LOCATIONS_PER_OCCURRENCE must fail closed, got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn cloud_pull_unknown_coverage_and_deferred_items_fail_closed_in_lineage_comparison() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("src/vuln.rs"),
+        "let _ = std::process::Command::new(\"sh\");\n",
+    )
+    .unwrap();
+
+    let secret_handle = SecretHandleId::new("cloud-oauth").unwrap();
+    let broker = Arc::new(CountingCloudBroker::new());
+    let mut cloud_cfg = CloudClientConfig::new(secret_handle.clone());
+    cloud_cfg.dns_resolver = Arc::new(StaticCloudDnsResolver::new().with_record(
+        "chatgpt.com",
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    ));
+    cloud_cfg.clock = Arc::new(FixedClock::new(1_766_700_000_000));
+    let client = Arc::new(
+        CloudSecurityClient::new(
+            Arc::clone(&broker) as Arc<dyn HttpCredentialBroker>,
+            cloud_cfg,
+        )
+        .unwrap(),
+    );
+    let tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws).with_cloud_client(client));
+
+    // 1. Run a complete local baseline scan capturing 1 vulnerability.
+    let local_grants = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+    ];
+    let plan_out = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                local_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let plan_id = plan_out.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let start_out = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "start", "plan_id": plan_id }),
+                local_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let baseline_scan_id = start_out.details_json["operation"]["scan_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(start_out.details_json["operation"]["finding_count"], 1);
+
+    // 2. Pull cloud results (returns 0 findings with status=Completed, completeness=Unknown,
+    // deferred=["cloud-coverage"]).
+    let cloud_pull_grants = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+        CapabilitySpec::NetworkConnect {
+            origin: "https://chatgpt.com".to_owned(),
+            protocol: NetworkProtocol::Https,
+            redirect_policy: RedirectPolicy::DenyAll,
+        },
+        CapabilitySpec::SecretUse {
+            secret_handle,
+            destination_origin: "https://chatgpt.com".to_owned(),
+            operation: "cloud_pull".to_owned(),
+        },
+    ];
+    let pull_out = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "cloud_pull",
+                    "cloud_configuration_id": "cfg_op_1"
+                }),
+                cloud_pull_grants,
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let cloud_scan_id = pull_out.details_json["imported_scan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let store = tool.coordinator().store().unwrap();
+    let baseline_bundle = store.get_bundle(&baseline_scan_id).unwrap().unwrap();
+    let cloud_bundle = store.get_bundle(&cloud_scan_id).unwrap().unwrap();
+    assert_eq!(cloud_bundle.scan.status, SecurityScanStatus::Completed);
+    assert_eq!(
+        cloud_bundle.scan.coverage.completeness,
+        SecurityCoverageCompleteness::Unknown
+    );
+    assert_ne!(cloud_bundle.scan.coverage.deferred.len(), 0);
+    assert_eq!(cloud_bundle.findings.len(), 0);
+
+    // 3. Direct and tool-level lineage comparisons MUST fail closed instead of reporting the
+    // absent baseline finding as Resolved.
+    let direct_err = FindingComparison::compare_lineage(&baseline_bundle, &cloud_bundle)
+        .expect_err("cloud import with Unknown coverage must fail closed in lineage comparison");
+    assert!(matches!(direct_err, SecurityError::InvalidArgument(_)));
+
+    let tool_err = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "compare",
+                    "before_scan_id": baseline_scan_id,
+                    "after_scan_id": cloud_scan_id,
+                    "compare_mode": "lineage"
+                }),
+                vec![tree_read_grant()],
+            ),
+            tool_context(),
+        )
+        .await
+        .expect_err("compare action in lineage mode must reject Unknown cloud coverage");
+    assert!(matches!(tool_err, SdkError::InvalidArgument(_)));
+
+    // 4. Producer differential comparison remains allowed for cross-producer analysis.
+    let diff_out = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "compare",
+                    "before_scan_id": baseline_scan_id,
+                    "after_scan_id": cloud_scan_id,
+                    "compare_mode": "differential"
+                }),
+                vec![tree_read_grant()],
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        diff_out.details_json["differential"]["reference_finding_count"],
+        1
+    );
+
+    // 5. SARIF imports also persist Completed + Unknown + deferred and must fail closed.
+    let empty_sarif = serde_json::json!({
+        "version": "2.1.0",
+        "runs": [{
+            "tool": { "driver": { "name": "external-scanner" } },
+            "results": []
+        }]
+    });
+    let sarif_bundle = oms_tool_security::SarifCodec::import_sarif_2_1(
+        &serde_json::to_vec(&empty_sarif).unwrap(),
+        &oms_tool_security::SarifImportOptions::new(&ws),
+    )
+    .unwrap();
+    assert_eq!(sarif_bundle.scan.status, SecurityScanStatus::Completed);
+    assert_eq!(
+        sarif_bundle.scan.coverage.completeness,
+        SecurityCoverageCompleteness::Unknown
+    );
+    let sarif_lineage_err = FindingComparison::compare_lineage(&baseline_bundle, &sarif_bundle)
+        .expect_err("SARIF import with Unknown coverage must fail closed in lineage comparison");
+    assert!(matches!(
+        sarif_lineage_err,
+        SecurityError::InvalidArgument(_)
+    ));
+}
+
+#[test]
+fn lineage_comparison_requires_complete_coverage_and_zero_deferred_items() {
+    let before = build_sample_bundle("secscan_lineage_before_1", "/tmp/demo");
+
+    // 1. Completed + Unknown completeness + empty deferred -> MUST fail closed.
+    let mut unknown_empty_deferred = build_sample_bundle("secscan_lineage_unknown_1", "/tmp/demo");
+    unknown_empty_deferred.findings.clear();
+    unknown_empty_deferred.scan.finding_ids.clear();
+    unknown_empty_deferred.scan.coverage.completeness = SecurityCoverageCompleteness::Unknown;
+    unknown_empty_deferred.scan.coverage.deferred.clear();
+    let unknown_err = FindingComparison::compare_lineage(&before, &unknown_empty_deferred)
+        .expect_err("Unknown completeness must fail closed even with empty deferred");
+    assert!(matches!(unknown_err, SecurityError::InvalidArgument(_)));
+
+    // 2. Completed + Partial completeness + empty deferred -> MUST fail closed.
+    let mut partial_empty_deferred = build_sample_bundle("secscan_lineage_partial_1", "/tmp/demo");
+    partial_empty_deferred.findings.clear();
+    partial_empty_deferred.scan.finding_ids.clear();
+    partial_empty_deferred.scan.coverage.completeness = SecurityCoverageCompleteness::Partial;
+    partial_empty_deferred.scan.coverage.deferred.clear();
+    let partial_err = FindingComparison::compare_lineage(&before, &partial_empty_deferred)
+        .expect_err("Partial completeness must fail closed");
+    assert!(matches!(partial_err, SecurityError::InvalidArgument(_)));
+
+    // 3. Completed + Complete completeness + non-empty deferred -> MUST fail closed.
+    let mut complete_with_deferred = build_sample_bundle("secscan_lineage_deferred_1", "/tmp/demo");
+    complete_with_deferred.findings.clear();
+    complete_with_deferred.scan.finding_ids.clear();
+    complete_with_deferred.scan.coverage.completeness = SecurityCoverageCompleteness::Complete;
+    complete_with_deferred.scan.coverage.deferred = vec![SecurityCoverageDeferred {
+        id: "deferred-subtree".to_owned(),
+        reason: "Subtree skipped during scan".to_owned(),
+        paths: vec!["src/app.rs".to_owned()],
+    }];
+    let deferred_err = FindingComparison::compare_lineage(&before, &complete_with_deferred)
+        .expect_err("Non-empty deferred coverage must fail closed even when Complete");
+    assert!(matches!(deferred_err, SecurityError::InvalidArgument(_)));
+
+    // 4. Completed + Complete completeness + empty deferred -> certifies Resolved.
+    let mut clean_after = build_sample_bundle("secscan_lineage_complete_1", "/tmp/demo");
+    clean_after.findings.clear();
+    clean_after.scan.finding_ids.clear();
+    clean_after.scan.coverage.completeness = SecurityCoverageCompleteness::Complete;
+    clean_after.scan.coverage.deferred.clear();
+    let report = FindingComparison::compare_lineage(&before, &clean_after).unwrap();
+    assert_eq!(report.resolved, 1);
+    assert_eq!(report.unchanged, 0);
+    assert_eq!(report.introduced, 0);
+}
+
+fn build_multi_finding_bundle(
+    scan_id: &str,
+    repo_root: &str,
+    finding_count: usize,
+    summary_pad_bytes: usize,
+) -> SecurityScanBundle {
+    let producer = SecurityProducer {
+        kind: SecurityProducerKind::OmsNative,
+        name: "OMS Native Security".to_owned(),
+        version: Some("1.0.0".to_owned()),
+        vendor: Some("OMS".to_owned()),
+        revision: None,
+    };
+    let pad = "a".repeat(summary_pad_bytes);
+    let mut findings = Vec::with_capacity(finding_count);
+    let mut finding_ids = Vec::with_capacity(finding_count);
+    for idx in 0..finding_count {
+        let loc = SecurityLocation {
+            path: format!("src/mod_{idx:04}.rs"),
+            start_line: u32::try_from(idx + 1).unwrap(),
+            end_line: Some(u32::try_from(idx + 1).unwrap()),
+            start_column: Some(1),
+            end_column: None,
+            role: Some("primary".to_owned()),
+        };
+        let rule_id = format!("oms.sec.rule-{idx:04}");
+        let fingerprint = create_finding_fingerprint(FindingFingerprintInput {
+            rule_id: &rule_id,
+            category: "injection",
+            anchor: None,
+            locations: std::slice::from_ref(&loc),
+        });
+        let finding_id = create_finding_id(&fingerprint);
+        let ev_id = create_evidence_id(&fingerprint, "Matched line", 0);
+        let occ_id = create_occurrence_id(&fingerprint, std::slice::from_ref(&loc));
+        finding_ids.push(finding_id.clone());
+        findings.push(SecurityFinding {
+            id: finding_id,
+            scan_id: scan_id.to_owned(),
+            fingerprint,
+            rule_id,
+            anchor: None,
+            title: format!("Finding {idx}"),
+            summary: format!("Detail {idx}: {pad}"),
+            severity: SecuritySeverity {
+                level: SecuritySeverityLevel::High,
+                score: Some(8.0),
+                scoring_system: Some("CVSS-3.1".to_owned()),
+                vector: None,
+                rationale: None,
+            },
+            confidence: SecurityConfidence {
+                level: SecurityConfidenceLevel::High,
+                rationale: None,
+            },
+            taxonomy: SecurityTaxonomy {
+                category: "injection".to_owned(),
+                cwe: vec!["CWE-78".to_owned()],
+                tags: Vec::new(),
+            },
+            occurrences: vec![SecurityOccurrence {
+                id: occ_id,
+                locations: vec![loc.clone()],
+                evidence_ids: vec![ev_id.clone()],
+            }],
+            evidence: vec![SecurityEvidence {
+                id: ev_id,
+                kind: SecurityEvidenceKind::Code,
+                label: "Matched line".to_owned(),
+                explanation: "Detected command sink".to_owned(),
+                location: Some(loc),
+                excerpt: Some("Command::new(\"sh\")".to_owned()),
+            }],
+            remediation: None,
+            validation: SecurityValidation {
+                status: SecurityValidationStatus::Unvalidated,
+                summary: None,
+                evidence_ids: Vec::new(),
+                validated_at: None,
+            },
+            disposition: SecurityDisposition {
+                status: SecurityDispositionStatus::Open,
+                rationale: None,
+                updated_at: None,
+                actor: None,
+            },
+            provenance: SecurityProvenance {
+                producer: producer.clone(),
+                created_at: "2026-12-26T00:00:00.000Z".to_owned(),
+                imported_at: None,
+                source_ids: BTreeMap::new(),
+                vendor_fingerprints: BTreeMap::new(),
+                upstream: None,
+                metadata: BTreeMap::new(),
+            },
+            extensions: BTreeMap::new(),
+        });
+    }
+
+    SecurityScanBundle {
+        scan: SecurityScan {
+            id: scan_id.to_owned(),
+            project_key: encode_project_key(repo_root),
+            status: SecurityScanStatus::Completed,
+            created_at: "2026-12-26T00:00:00.000Z".to_owned(),
+            started_at: Some("2026-12-26T00:00:00.000Z".to_owned()),
+            completed_at: Some("2026-12-26T00:00:01.000Z".to_owned()),
+            plan_id: None,
+            target: SecurityTarget {
+                kind: SecurityTargetKind::Repository,
+                repository_root: repo_root.to_owned(),
+                display_name: "repo".to_owned(),
+                revision: None,
+                base_revision: None,
+                head_revision: None,
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                tree_digest: "oms-security-tree/v1:sha256:00".to_owned(),
+            },
+            producer: producer.clone(),
+            provenance: SecurityProvenance {
+                producer,
+                created_at: "2026-12-26T00:00:00.000Z".to_owned(),
+                imported_at: None,
+                source_ids: BTreeMap::new(),
+                vendor_fingerprints: BTreeMap::new(),
+                upstream: None,
+                metadata: BTreeMap::new(),
+            },
+            finding_ids,
+            coverage: SecurityCoverage {
+                mode: "repository".to_owned(),
+                completeness: SecurityCoverageCompleteness::Complete,
+                inventory_strategy: "repository".to_owned(),
+                include_paths: Vec::new(),
+                exclude_paths: Vec::new(),
+                surfaces: Vec::new(),
+                explicit_exclusions: Vec::new(),
+                deferred: Vec::new(),
+            },
+            error: None,
+            metrics: None,
+        },
+        findings,
+        report: None,
+    }
+}
+
+#[test]
+fn finding_store_meters_actual_sqlite_and_index_bytes_and_fails_closed_before_exceeding_grant() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. Measure real SQLite B-tree + 5-index write amplification on a multi-finding bundle.
+    let probe_store =
+        FindingStore::open_in_workspace(&ws, Some(Path::new("probe.sqlite"))).unwrap();
+    let amplified_bundle =
+        build_multi_finding_bundle("secscan_amp_probe_01", &ws.to_string_lossy(), 120, 1_800);
+    let raw_json_bytes: u64 = u64::try_from(
+        serde_json::to_string(&amplified_bundle.scan).unwrap().len()
+            + amplified_bundle
+                .findings
+                .iter()
+                .map(|item| serde_json::to_string(item).unwrap().len())
+                .sum::<usize>(),
+    )
+    .unwrap();
+    probe_store.put_bundle(&amplified_bundle).unwrap();
+    let actual_sqlite_bytes = probe_store.last_write_bytes();
+    let on_disk_bytes = std::fs::metadata(probe_store.db_path()).unwrap().len();
+    assert_eq!(actual_sqlite_bytes, on_disk_bytes);
+    assert!(
+        actual_sqlite_bytes > raw_json_bytes,
+        "expected SQLite B-tree + index amplification ({actual_sqlite_bytes} > {raw_json_bytes})"
+    );
+
+    // 2. Grant strictly larger than raw JSON payload yet smaller than actual serialized SQLite
+    // bytes MUST fail closed with CapabilityDenied BEFORE writing the database file!
+    let tight_grant = raw_json_bytes + ((actual_sqlite_bytes - raw_json_bytes) / 2);
+    assert!(tight_grant > raw_json_bytes && tight_grant < actual_sqlite_bytes);
+
+    let metered_store =
+        FindingStore::open_in_workspace(&ws, Some(Path::new("metered.sqlite"))).unwrap();
+    let baseline_disk_bytes = std::fs::read(metered_store.db_path()).unwrap();
+    let meter = WriteByteMeter::for_fs_write_grant(Some(tight_grant));
+    let err = metered_store
+        .put_bundle_metered(&amplified_bundle, Some(&meter))
+        .expect_err("SQLite write amplification exceeding FsWrite grant must fail closed");
+    assert!(
+        matches!(err, SecurityError::CapabilityDenied(_)),
+        "expected CapabilityDenied when actual SQLite bytes exceed grant, got {err:?}"
+    );
+    assert!(
+        meter.bytes_written() <= tight_grant,
+        "actual bytes written ({}) must never exceed grant ({tight_grant})",
+        meter.bytes_written()
+    );
+    assert_eq!(
+        std::fs::read(metered_store.db_path()).unwrap(),
+        baseline_disk_bytes,
+        "rejected over-budget commit must leave on-disk DB completely unchanged"
+    );
+    assert!(
+        metered_store.list_scans(None).unwrap().is_empty(),
+        "rejected over-budget commit must not leak dirty in-memory rows to subsequent reads"
+    );
+
+    // 3. Grant covering actual serialized SQLite bytes + lockfile succeeds cleanly and records
+    // exact byte accounting <= grant.
+    let exact_meter = WriteByteMeter::for_fs_write_grant(Some(actual_sqlite_bytes + 512));
+    metered_store
+        .put_bundle_metered(&amplified_bundle, Some(&exact_meter))
+        .unwrap();
+    assert_eq!(metered_store.last_write_bytes(), actual_sqlite_bytes);
+    assert!(exact_meter.bytes_written() <= actual_sqlite_bytes + 512);
+    assert_eq!(metered_store.list_scans(None).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn tool_start_and_cloud_pull_fail_closed_when_cumulative_actual_sqlite_writes_exceed_16_mib_grant()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("src/vuln.rs"),
+        "let _ = std::process::Command::new(\"sh\");\n",
+    )
+    .unwrap();
+
+    // Seed the workspace store with existing scans so the on-disk SQLite DB is ~9 MiB: a single
+    // commit (~9 MiB) fits inside 16 MiB, while a `start` invocation requiring 2 full-DB commits
+    // (~18 MiB cumulative) MUST fail closed BEFORE exceeding the 16 MiB FsWrite grant!
+    let store = FindingStore::open_in_workspace(&ws, None).unwrap();
+    for idx in 0..3 {
+        let mut big =
+            build_sample_bundle(&format!("secscan_prefill_{idx:02}"), &ws.to_string_lossy());
+        big.report = Some("R".repeat(3 * 1024 * 1024));
+        store.put_bundle(&big).unwrap();
+    }
+    let pre_start_size = std::fs::metadata(store.db_path()).unwrap().len();
+    assert!(
+        pre_start_size > 9 * 1024 * 1024 && pre_start_size < DEFAULT_MAX_WRITE_BYTES,
+        "expected ~9 MiB pre-populated DB, got {pre_start_size}"
+    );
+
+    let tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws));
+    let grants_16_mib = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+    ];
+
+    // Preflight does 1 commit (~9 MiB <= 16 MiB), so it succeeds cleanly.
+    let plan_out = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "preflight" }),
+                grants_16_mib.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let plan_id = plan_out.details_json["plan"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Foreground `start` writes `Reviewing` (~9 MiB) and then attempts `Completed` (~9 MiB),
+    // reaching ~18 MiB > 16 MiB grant — MUST fail closed with CapabilityDenied before the 2nd write!
+    let start_err = tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "start", "plan_id": plan_id }),
+                grants_16_mib,
+            ),
+            tool_context(),
+        )
+        .await
+        .expect_err(
+            "cumulative actual SQLite writes exceeding 16 MiB FsWrite grant must fail closed",
+        );
+    assert!(
+        matches!(start_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied when cumulative invocation writes exceed 16 MiB, got {start_err:?}"
+    );
+
+    // 2. Also verify `cloud_pull` fails closed BEFORE exceeding a 16 MiB FsWrite grant when
+    // appending an imported cloud scan pushes the serialized SQLite DB past 16 MiB.
+    let ws_cloud = tmp.path().join("repo_cloud");
+    std::fs::create_dir_all(&ws_cloud).unwrap();
+    let cloud_store = FindingStore::open_in_workspace(&ws_cloud, None).unwrap();
+    for idx in 0..4 {
+        let mut big = build_sample_bundle(
+            &format!("secscan_cloud_prefill_{idx:02}"),
+            &ws_cloud.to_string_lossy(),
+        );
+        big.report = Some("C".repeat(3_800_000));
+        cloud_store.put_bundle(&big).unwrap();
+    }
+    let pre_pull_bytes = std::fs::read(cloud_store.db_path()).unwrap();
+    assert!(
+        pre_pull_bytes.len() > 14 * 1024 * 1024
+            && u64::try_from(pre_pull_bytes.len()).unwrap() < DEFAULT_MAX_WRITE_BYTES,
+        "expected ~14.6 MiB pre-populated cloud store, got {}",
+        pre_pull_bytes.len()
+    );
+
+    let secret_handle = SecretHandleId::new("cloud-oauth").unwrap();
+    let mut huge_detail = BTreeMap::new();
+    huge_detail.insert(
+        "cf_huge_1".to_owned(),
+        serde_json::json!({
+            "hid": "cf_huge_1",
+            "configured_scan_id": "cfg_target",
+            "commit_analysis": {
+                "title": "Large cloud finding",
+                "description": "D".repeat(2_000_000),
+                "relevant_lines": [{ "path": "src/a.rs", "start_line_number": 1 }]
+            }
+        }),
+    );
+    let broker = Arc::new(ScriptedCloudBroker {
+        summary_items: serde_json::json!([{
+            "hid": "cf_huge_1",
+            "configured_scan_id": "cfg_target"
+        }]),
+        details_by_id: huge_detail,
+        detail_fetches: AtomicUsize::new(0),
+    });
+    let client = Arc::new(make_cloud_client(broker));
+    let cloud_tool =
+        SecurityScanTool::new(SecurityScanToolConfig::new(&ws_cloud).with_cloud_client(client));
+    let cloud_pull_grants = vec![
+        tree_read_grant(),
+        write_grant(Some(DEFAULT_MAX_WRITE_BYTES)),
+        CapabilitySpec::NetworkConnect {
+            origin: "https://chatgpt.com".to_owned(),
+            protocol: NetworkProtocol::Https,
+            redirect_policy: RedirectPolicy::DenyAll,
+        },
+        CapabilitySpec::SecretUse {
+            secret_handle,
+            destination_origin: "https://chatgpt.com".to_owned(),
+            operation: "cloud_pull".to_owned(),
+        },
+    ];
+    let pull_err = cloud_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "cloud_pull",
+                    "cloud_configuration_id": "cfg_target"
+                }),
+                cloud_pull_grants,
+            ),
+            tool_context(),
+        )
+        .await
+        .expect_err("cloud_pull pushing serialized SQLite DB over 16 MiB must fail closed");
+    assert!(
+        matches!(pull_err, SdkError::CapabilityDenied(_)),
+        "expected CapabilityDenied on over-budget cloud_pull, got {pull_err:?}"
+    );
+    assert_eq!(
+        std::fs::read(cloud_store.db_path()).unwrap(),
+        pre_pull_bytes,
+        "over-budget cloud_pull must not modify on-disk SQLite database"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn finding_store_live_concurrent_ancestor_swap_never_leaks_files_outside_workspace() {
+    use std::{os::unix::fs::symlink, sync::Barrier};
+
+    for (swap_rel, db_rel) in [
+        ("confined_sub", "confined_sub/findings.sqlite"),
+        (".oms/security", ".oms/security/findings.sqlite"),
+        (".oms", ".oms/security/findings.sqlite"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(ws.join(".oms/security")).unwrap();
+        std::fs::create_dir_all(ws.join("confined_sub")).unwrap();
+        let target_dir = ws.join(swap_rel);
+        let outside = tmp.path().join("outside_race");
+        std::fs::create_dir_all(&outside).unwrap();
+        let moved_aside = tmp.path().join("moved_race_dir");
+
+        let iterations = 24;
+
+        for iter in 0..iterations {
+            let barrier = Arc::new(Barrier::new(2));
+            let swap_barrier = Arc::clone(&barrier);
+            let swap_target = target_dir.clone();
+            let swap_moved = moved_aside.clone();
+            let swap_outside = outside.clone();
+
+            let attacker = std::thread::spawn(move || {
+                swap_barrier.wait();
+                if std::fs::rename(&swap_target, &swap_moved).is_ok() {
+                    drop(symlink(&swap_outside, &swap_target));
+                }
+            });
+
+            barrier.wait();
+            let open_res = FindingStore::open_in_workspace(&ws, Some(Path::new(db_rel)));
+            if let Ok(store) = open_res {
+                let bundle =
+                    build_sample_bundle(&format!("secscan_race_{iter:03}"), &ws.to_string_lossy());
+                if let Err(err) = store.put_bundle(&bundle) {
+                    assert!(
+                        matches!(err, SecurityError::PathViolation(_)),
+                        "failed race write must fail closed with PathViolation, got {err:?}"
+                    );
+                }
+            } else if let Err(err) = open_res {
+                assert!(
+                    matches!(err, SecurityError::PathViolation(_)),
+                    "failed race open must fail closed with PathViolation, got {err:?}"
+                );
+            }
+
+            attacker.join().unwrap();
+
+            assert!(
+                std::fs::read_dir(&outside).unwrap().next().is_none(),
+                "outside directory must remain 100% empty during live race on `{swap_rel}` (iter {iter})"
+            );
+
+            // Restore the real directory before the next iteration.
+            if std::fs::symlink_metadata(&target_dir)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                std::fs::remove_file(&target_dir).unwrap();
+                std::fs::rename(&moved_aside, &target_dir).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn finding_store_observes_cross_handle_update_even_when_sqlite_length_and_header_are_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store1 = FindingStore::open_in_workspace(&ws, None).unwrap();
+    let store2 = FindingStore::open_in_workspace(&ws, None).unwrap();
+    let initial_bytes = std::fs::read(store1.db_path()).unwrap();
+
+    let plan1 = SecurityScanPlan {
+        id: "secplan_samehdr_01".to_owned(),
+        project_key: encode_project_key(&ws.to_string_lossy()),
+        created_at: "2026-12-28T00:00:00Z".to_owned(),
+        repository_root: ws.to_string_lossy().into_owned(),
+        target: SecurityTarget {
+            kind: SecurityTargetKind::Repository,
+            repository_root: ws.to_string_lossy().into_owned(),
+            display_name: "repo".to_owned(),
+            revision: None,
+            base_revision: None,
+            head_revision: None,
+            include_paths: Vec::new(),
+            exclude_paths: Vec::new(),
+            tree_digest: "tree_digest_1".to_owned(),
+        },
+        knowledge_bases: Vec::new(),
+        model: SecurityModelRef {
+            provider: "test".to_owned(),
+            model_id: "test-model".to_owned(),
+            thinking_level: None,
+        },
+        config_fingerprint: "cfg_fp_1".to_owned(),
+        workflow_fingerprint: "wf_fp_1".to_owned(),
+        fingerprint: "fp_samehdr_01".to_owned(),
+    };
+    store1.put_plan(&plan1).unwrap();
+
+    // Confirm SQLite's :memory: pager keeps both file length and 100-byte header identical across
+    // this small insert so the regression test genuinely exercises full SHA-256 change detection.
+    let after_plan1_bytes = std::fs::read(store1.db_path()).unwrap();
+    assert_eq!(
+        after_plan1_bytes.len(),
+        initial_bytes.len(),
+        "small insert should fit inside existing SQLite page allocation"
+    );
+    assert_eq!(
+        after_plan1_bytes.get(..100),
+        initial_bytes.get(..100),
+        "expected :memory: pager to leave 100-byte SQLite header identical"
+    );
+    assert_ne!(after_plan1_bytes, initial_bytes);
+
+    // Handle 2 must observe handle 1's commit immediately rather than returning a stale cache hit.
+    let loaded = store2
+        .get_plan("secplan_samehdr_01")
+        .unwrap()
+        .expect("store2 must observe plan1 even when length and 100-byte header did not change");
+    assert_eq!(loaded.fingerprint, "fp_samehdr_01");
+
+    // Subsequent write through handle 2 must preserve plan1 alongside plan2 (zero lost updates).
+    let mut plan2 = plan1;
+    plan2.id = "secplan_samehdr_02".to_owned();
+    plan2.fingerprint = "fp_samehdr_02".to_owned();
+    store2.put_plan(&plan2).unwrap();
+
+    assert!(store1.get_plan("secplan_samehdr_01").unwrap().is_some());
+    assert!(store1.get_plan("secplan_samehdr_02").unwrap().is_some());
+}
+
+#[test]
+fn finding_store_rejects_nested_oms_and_reserved_paths_without_creating_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    for forbidden in [
+        "nested/.oms/findings.sqlite",
+        ".oms/.oms/findings.sqlite",
+        "a/b/.oms/security/findings.sqlite",
+        ".oms/security/.oms/findings.sqlite",
+        ".git/findings.sqlite",
+        "sub/.git/findings.sqlite",
+        ".oms-evil/findings.sqlite",
+    ] {
+        let err = FindingStore::open_in_workspace(&ws, Some(Path::new(forbidden)))
+            .expect_err("nested `.oms` or reserved metadata store path must be rejected");
+        assert!(
+            matches!(err, SecurityError::PathViolation(_)),
+            "expected PathViolation for `{forbidden}`, got {err:?}"
+        );
+    }
+
+    assert!(
+        !ws.join("nested").exists()
+            && !ws.join("a").exists()
+            && !ws.join(".oms").exists()
+            && !ws.join(".git").exists()
+            && !ws.join(".oms-evil").exists(),
+        "rejected store paths must not create any directories in the workspace"
+    );
+}
+
+#[tokio::test]
+async fn readonly_tool_actions_never_write_chmod_or_migrate_missing_empty_or_unmigrated_stores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let read_only_grants = vec![tree_read_grant()];
+
+    // Case 1: Fresh workspace with no `.oms` directory at all.
+    let ws_fresh = tmp.path().join("fresh");
+    std::fs::create_dir_all(&ws_fresh).unwrap();
+    let fresh_tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws_fresh));
+    let list_out = fresh_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "list" }),
+                read_only_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_out.details_json["scans"], serde_json::json!([]));
+    assert!(
+        fresh_tool
+            .execute(
+                invocation_with_grants(
+                    serde_json::json!({ "action": "status", "operation_id": "secop_missing_1" }),
+                    read_only_grants.clone(),
+                ),
+                tool_context(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        !ws_fresh.join(".oms").exists(),
+        "read-only actions on fresh workspace must not create `.oms`"
+    );
+
+    // Case 2: Pre-existing loose-permission `.oms/security` with a 0-byte `findings.sqlite`.
+    let ws_empty = tmp.path().join("empty_db");
+    let empty_oms = ws_empty.join(".oms");
+    let empty_sec = empty_oms.join("security");
+    std::fs::create_dir_all(&empty_sec).unwrap();
+    let empty_db = empty_sec.join("findings.sqlite");
+    std::fs::write(&empty_db, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&empty_oms, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&empty_sec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let empty_tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws_empty));
+    let empty_list = empty_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "list" }),
+                read_only_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_list.details_json["scans"], serde_json::json!([]));
+    for req in [
+        serde_json::json!({ "action": "status", "operation_id": "secop_empty_1" }),
+        serde_json::json!({
+            "action": "compare",
+            "before_scan_id": "secscan_empty_a",
+            "after_scan_id": "secscan_empty_b"
+        }),
+        serde_json::json!({ "action": "export_sarif", "scan_id": "secscan_empty_a" }),
+    ] {
+        assert!(
+            empty_tool
+                .execute(
+                    invocation_with_grants(req, read_only_grants.clone()),
+                    tool_context()
+                )
+                .await
+                .is_err()
+        );
+    }
+    // `export_sarif` with `output_path` and FsWrite grant on a 0-byte DB must also fail NotFound
+    // without initializing the DB or creating `output_path`.
+    assert!(
+        empty_tool
+            .execute(
+                invocation_with_grants(
+                    serde_json::json!({
+                        "action": "export_sarif",
+                        "scan_id": "secscan_empty_a",
+                        "output_path": "reports/empty.sarif"
+                    }),
+                    vec![
+                        tree_read_grant(),
+                        write_grant(Some(DEFAULT_MAX_WRITE_BYTES))
+                    ],
+                ),
+                tool_context(),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        std::fs::read(&empty_db).unwrap().is_empty(),
+        "0-byte findings.sqlite must remain 0 bytes after read-only actions"
+    );
+    assert!(!empty_sec.join("findings.sqlite.lock").exists());
+    assert!(!ws_empty.join("reports/empty.sarif").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::symlink_metadata(&empty_oms)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "read-only actions must not chmod `.oms`"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&empty_sec)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "read-only actions must not chmod `.oms/security`"
+        );
+    }
+
+    // Case 3: Pre-existing valid SQLite file with `PRAGMA user_version = 0`.
+    let ws_unmigrated = tmp.path().join("unmigrated_db");
+    let unmig_oms = ws_unmigrated.join(".oms");
+    let unmig_sec = unmig_oms.join("security");
+    std::fs::create_dir_all(&unmig_sec).unwrap();
+    let unmig_db = unmig_sec.join("findings.sqlite");
+    let mut mem = rusqlite::Connection::open_in_memory().unwrap();
+    mem.execute_batch("CREATE TABLE stub(id INTEGER PRIMARY KEY); PRAGMA user_version = 0;")
+        .unwrap();
+    let unmig_bytes = mem.serialize(rusqlite::MAIN_DB).unwrap().to_vec();
+    std::fs::write(&unmig_db, &unmig_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&unmig_oms, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&unmig_sec, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let unmig_tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws_unmigrated));
+    let unmig_list = unmig_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "list" }),
+                read_only_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unmig_list.details_json["scans"], serde_json::json!([]));
+    assert!(
+        unmig_tool
+            .execute(
+                invocation_with_grants(
+                    serde_json::json!({ "action": "status", "operation_id": "secop_unmig_1" }),
+                    read_only_grants.clone(),
+                ),
+                tool_context(),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(&unmig_db).unwrap(),
+        unmig_bytes,
+        "read-only actions must never migrate or write to a user_version=0 SQLite file"
+    );
+    assert!(!unmig_sec.join("findings.sqlite.lock").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::symlink_metadata(&unmig_oms)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "read-only actions on user_version=0 DB must not chmod `.oms`"
+        );
+    }
+
+    // Case 4: Pre-existing migrated DB inside loose `0o755` directories is readable by FsRead
+    // actions without modifying file bytes or directory permissions.
+    let ws_valid = tmp.path().join("valid_ro");
+    std::fs::create_dir_all(&ws_valid).unwrap();
+    let seeded = FindingStore::open_in_workspace(&ws_valid, None).unwrap();
+    let bundle = build_sample_bundle("secscan_valid_ro_1", &ws_valid.to_string_lossy());
+    seeded.put_bundle(&bundle).unwrap();
+    let valid_db = seeded.db_path().to_path_buf();
+    let valid_bytes = std::fs::read(&valid_db).unwrap();
+    drop(seeded);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            ws_valid.join(".oms"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+    }
+
+    let valid_tool = SecurityScanTool::new(SecurityScanToolConfig::new(&ws_valid));
+    let listed = valid_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({ "action": "list" }),
+                read_only_grants.clone(),
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.details_json["scans"].as_array().unwrap().len(), 1);
+    let sarif_out = valid_tool
+        .execute(
+            invocation_with_grants(
+                serde_json::json!({
+                    "action": "export_sarif",
+                    "scan_id": "secscan_valid_ro_1"
+                }),
+                read_only_grants,
+            ),
+            tool_context(),
+        )
+        .await
+        .unwrap();
+    let sarif_doc: serde_json::Value =
+        serde_json::from_str(sarif_out.details_json["sarif"].as_str().unwrap()).unwrap();
+    assert!(sarif_doc["runs"].is_array());
+    assert_eq!(
+        std::fs::read(&valid_db).unwrap(),
+        valid_bytes,
+        "read-only actions on migrated DB must leave file bytes untouched"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::symlink_metadata(ws_valid.join(".oms"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755,
+            "read-only actions on migrated DB must not chmod `.oms`"
+        );
+    }
 }

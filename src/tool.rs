@@ -18,8 +18,8 @@ use oms_contracts::{
 use oms_sdk::{SdkError, Tool, ToolExecutionContext};
 
 use self::grants::{
-    default_cloud_origin, has_deny_all_network_grant, has_fs_read_grant, has_fs_write_grant,
-    has_secret_use_grant, security_scan_input_schema,
+    GrantedWriteBudget, default_cloud_origin, granted_fs_write_limit, has_deny_all_network_grant,
+    has_fs_read_grant, has_fs_write_grant, has_secret_use_grant, security_scan_input_schema,
 };
 pub use self::input::{
     SecurityScanAction, SecurityScanInput, ToolLookbackArg, ToolValidationEvidenceArg,
@@ -28,11 +28,13 @@ use crate::{
     cloud::{CloudSecurityClient, DEFAULT_CLOUD_SECRET_HANDLE},
     coordinator::{MAX_KNOWLEDGE_BASE_FILE_BYTES, SecurityCoordinator, SecurityCoordinatorConfig},
     error::SecurityError,
+    store::WriteByteMeter,
     types::{DEFAULT_MAX_SARIF_JSON_BYTES, SECURITY_SCAN_TOOL_ID, WORKSPACE_ROOT_HANDLE},
 };
 
-/// Default `max_write_bytes` declared and enforced for workspace SQLite/store mutating actions
-/// (`16 MiB`, covering SQLite database, WAL/SHM sidecars, findings, and reports).
+/// Default `max_write_bytes` declared and enforced for workspace SQLite store mutating actions
+/// (`16 MiB`, metered byte-for-byte against actual lockfile and serialized SQLite database writes
+/// before any byte hits disk).
 pub const DEFAULT_MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Configuration for [`SecurityScanTool`].
@@ -386,7 +388,7 @@ impl Tool for SecurityScanTool {
 
         ToolDescriptor {
             tool_id: SECURITY_SCAN_TOOL_ID.to_owned(),
-            description: "Run workspace-confined security scans, persist and validate findings in SQLite WAL, compare scan lineage, export redacted SARIF 2.1.0, and perform brokered DNS-pinned Codex Security cloud operations."
+            description: "Run workspace-confined security scans, persist and validate findings in a handle-confined SQLite store, compare scan lineage, export redacted SARIF 2.1.0, and perform brokered DNS-pinned Codex Security cloud operations."
                 .to_owned(),
             input_schema_json: security_scan_input_schema(),
             scheduling_class: SchedulingClass::Write,
@@ -471,8 +473,21 @@ impl Tool for SecurityScanTool {
             &invocation.granted_capabilities,
         )?;
 
+        let write_meter = match granted_fs_write_limit(
+            &invocation.granted_capabilities,
+            &self.workspace_root_handle,
+        ) {
+            GrantedWriteBudget::Denied => None,
+            GrantedWriteBudget::Unbounded => {
+                Some(Arc::new(WriteByteMeter::for_fs_write_grant(None)))
+            }
+            GrantedWriteBudget::Bounded(limit) => {
+                Some(Arc::new(WriteByteMeter::for_fs_write_grant(Some(limit))))
+            }
+        };
+
         let (text, details) = self
-            .dispatch(input, &invocation, &ctx)
+            .dispatch(input, &invocation, &ctx, write_meter)
             .await
             .map_err(SdkError::from)?;
 

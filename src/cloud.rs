@@ -49,7 +49,7 @@ use self::{
 use crate::{
     error::SecurityError,
     redaction::SecretScrubber,
-    store::FindingStore,
+    store::{FindingStore, WriteByteMeter},
     types::{
         DEFAULT_MAX_FINDINGS_PER_SCAN, SecurityCoverage, SecurityCoverageCompleteness,
         SecurityCoverageDeferred, SecurityProducer, SecurityProducerKind, SecurityProvenance,
@@ -520,6 +520,28 @@ impl CloudSecurityClient {
         store: &FindingStore,
         epochs: CloudFencingEpochs,
     ) -> Result<SecurityScanBundle, SecurityError> {
+        self.pull_results_metered(
+            configuration_id,
+            repository_root,
+            expected_repo_url,
+            store,
+            epochs,
+            None,
+        )
+        .await
+    }
+
+    /// Pull, scrub, and persist cloud findings while metering exact serialized SQLite bytes
+    /// against `meter` before writing to disk.
+    pub(crate) async fn pull_results_metered(
+        &self,
+        configuration_id: &str,
+        repository_root: &str,
+        expected_repo_url: Option<&str>,
+        store: &FindingStore,
+        epochs: CloudFencingEpochs,
+        meter: Option<&WriteByteMeter>,
+    ) -> Result<SecurityScanBundle, SecurityError> {
         let imported_at = format_utc_iso8601(self.config.clock.now_unix_ms());
         let configuration = self.get_configuration(configuration_id, epochs).await?;
         if let Some(expected_url) = expected_repo_url {
@@ -649,7 +671,7 @@ impl CloudSecurityClient {
         };
 
         let scrubbed = self.config.scrubber.scrub_bundle(&bundle)?;
-        store.put_bundle(&scrubbed)?;
+        store.put_bundle_metered(&scrubbed, meter)?;
         Ok(scrubbed)
     }
 

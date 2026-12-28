@@ -828,16 +828,23 @@ fn finding_store_opens_cleanly_through_symlinked_ancestor_simulating_macos_priva
 
     let symlinked_workspace = var_symlink.join("folders").join("workspace");
     let store = FindingStore::open_in_workspace(&symlinked_workspace, None).unwrap();
-    assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+    assert_eq!(store.journal_mode().unwrap().to_ascii_lowercase(), "memory");
     assert!(store.db_path().exists());
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(
+            !std::path::Path::new(&format!("{}{suffix}", store.db_path().display())).exists(),
+            "handle-confined in-memory store must not create ambient `{suffix}` sidecars"
+        );
+    }
 
     // Standalone open through the simulated `/var -> /private/var` ancestor symlink also succeeds.
     let standalone_path = var_symlink.join("folders").join("standalone.sqlite");
     let standalone = FindingStore::open_at_path(&standalone_path).unwrap();
     assert_eq!(
         standalone.journal_mode().unwrap().to_ascii_lowercase(),
-        "wal"
+        "memory"
     );
+    assert!(standalone.db_path().exists());
 }
 
 #[cfg(unix)]
