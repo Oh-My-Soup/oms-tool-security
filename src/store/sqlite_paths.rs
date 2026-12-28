@@ -82,6 +82,8 @@ pub(crate) struct PreparedStoragePaths {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenRaceStage {
     BeforeOmsPrepare,
+    BeforeOmsCreate,
+    BeforeOmsHarden,
     BeforeOmsPin,
     AfterOmsPinBeforeLock,
     AfterLockBeforeCommit,

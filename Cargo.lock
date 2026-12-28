@@ -496,6 +496,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-security-private-dir"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "oms-platform-user",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "oms-tool-security"
 version = "0.1.0"
 dependencies = [
@@ -506,6 +515,7 @@ dependencies = [
  "oms-platform-user",
  "oms-redaction-kernel",
  "oms-sdk",
+ "oms-security-private-dir",
  "oms-wire",
  "percent-encoding",
  "rusqlite",

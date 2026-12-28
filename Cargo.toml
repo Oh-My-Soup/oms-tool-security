@@ -13,6 +13,7 @@ hex = "0.4"
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
 oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
+oms-security-private-dir = { path = "crates/oms-security-private-dir" }
 oms-redaction-kernel = { path = "../oms-engine/crates/oms-redaction-kernel" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 oms-wire = { path = "../oms-contracts/crates/oms-wire" }

@@ -8,13 +8,12 @@
 //!   `fstat`-checks, `fchmod(0o700)`-hardens, and pins depth-1 `.oms` strictly through
 //!   `/proc/self/fd/{ws_fd}/.oms` (zero ambient path resolution; immune to workspace/ancestor
 //!   renames and symlink swaps).
-//! - **macOS**: opens directories atomically with kernel `O_DIRECTORY | O_NOFOLLOW_ANY` (refusing
-//!   symlinks at every ancestor and leaf component), verifies ownership/mode via `fstat`, and
-//!   tightens permissions strictly via `fchmod` on the open descriptor.
-//! - **Windows**: pins the workspace root and `.oms` with `FILE_LIST_DIRECTORY` +
-//!   `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` while omitting
-//!   `FILE_SHARE_DELETE`, so NTFS kernel `IoSetShareAccess` blocks renames/deletes of `.oms`,
-//!   the workspace root, and every ancestor directory above it throughout preparation and pinning.
+//! - **macOS**: pins the canonical workspace descriptor, creates/opens `.oms` with
+//!   `mkdirat`/`openat`, hardens it with `fchmod`, and cross-binds both `ConfinedRoot` instances
+//!   to the pinned descriptors before trusting database or sidecar paths.
+//! - **Windows**: creates/opens `.oms` with `NtCreateFile` relative to the pinned workspace,
+//!   validates its owner and applies a protected owner-only inheritable OICI ACL through the open
+//!   handle, then file-ID-binds both `ConfinedRoot` instances with exclusive identity markers.
 
 use std::path::Path;
 
@@ -76,10 +75,12 @@ mod platform {
     use std::os::fd::AsRawFd;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(not(target_os = "macos"))]
+    use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
     use std::{
-        fs::{self, DirBuilder, File, Metadata, OpenOptions},
+        fs::{self, File, Metadata, OpenOptions},
         io::{self, ErrorKind},
-        os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+        os::unix::fs::{MetadataExt, PermissionsExt},
         path::{Path, PathBuf},
     };
 
@@ -89,6 +90,8 @@ mod platform {
     #[cfg(all(test, unix))]
     use super::OpenRaceStage;
     use super::PinnedWorkspaceOms;
+    #[cfg(target_os = "macos")]
+    use crate::store::confined_private_dir::prepare_private_child_bound;
     use crate::{
         error::SecurityError,
         store::sqlite_paths::{
@@ -359,6 +362,7 @@ mod platform {
         Ok(())
     }
 
+    #[cfg(not(target_os = "macos"))]
     pub(super) fn pin_workspace_and_prepare_oms(
         canon_ws: &Path,
         oms_component: &str,
@@ -396,6 +400,10 @@ mod platform {
             Err(err) if err.kind() == ErrorKind::NotFound => {
                 #[cfg(not(target_os = "linux"))]
                 verify_live_workspace_identity(canon_ws, pinned_ws_id)?;
+                #[cfg(test)]
+                if let Some(hook) = race_hook {
+                    hook(OpenRaceStage::BeforeOmsCreate);
+                }
                 match DirBuilder::new().mode(PRIVATE_DIR_MODE).create(&oms_target) {
                     Ok(()) => {}
                     Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {}
@@ -436,6 +444,10 @@ mod platform {
                 )));
             }
         }
+        #[cfg(test)]
+        if let Some(hook) = race_hook {
+            hook(OpenRaceStage::BeforeOmsHarden);
+        }
         tighten_dir_fd(&oms_dir, &oms_meta, oms_abs, "`.oms` directory")?;
 
         #[cfg(test)]
@@ -462,6 +474,59 @@ mod platform {
             oms_confined,
             pinned_ws_id,
             pinned_oms_id,
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn pin_workspace_and_prepare_oms(
+        canon_ws: &Path,
+        oms_component: &str,
+        _oms_abs: &Path,
+        #[cfg(test)] race_hook: Option<&dyn Fn(OpenRaceStage)>,
+    ) -> Result<PinnedWorkspaceOms, SecurityError> {
+        #[cfg(test)]
+        if let Some(hook) = race_hook {
+            hook(OpenRaceStage::BeforeOmsPrepare);
+        }
+        #[cfg(test)]
+        let before_create = || {
+            if let Some(hook) = race_hook {
+                hook(OpenRaceStage::BeforeOmsCreate);
+            }
+        };
+        #[cfg(test)]
+        let before_harden = || {
+            if let Some(hook) = race_hook {
+                hook(OpenRaceStage::BeforeOmsHarden);
+            }
+        };
+        #[cfg(test)]
+        let before_pin = || {
+            if let Some(hook) = race_hook {
+                hook(OpenRaceStage::BeforeOmsPin);
+            }
+        };
+        let bound = prepare_private_child_bound(
+            canon_ws,
+            oms_component,
+            #[cfg(test)]
+            Some(&before_create),
+            #[cfg(not(test))]
+            None,
+            #[cfg(test)]
+            Some(&before_harden),
+            #[cfg(not(test))]
+            None,
+            #[cfg(test)]
+            Some(&before_pin),
+            #[cfg(not(test))]
+            None,
+        )?;
+        Ok(PinnedWorkspaceOms {
+            ws_confined: bound.parent_confined,
+            oms_confined: bound.child_confined,
+            pinned_ws_id: bound.parent_id,
+            pinned_oms_id: bound.child_id,
         })
     }
 
@@ -565,10 +630,16 @@ mod platform {
     };
 
     use oms_platform_fs_safe::{ConfinedRoot, EntryKind};
-    use oms_platform_user::{canonicalize, private};
+    use oms_platform_user::canonicalize;
 
     use super::PinnedWorkspaceOms;
-    use crate::{error::SecurityError, store::sqlite_paths::is_shared_canonical_dir};
+    use crate::{
+        error::SecurityError,
+        store::{
+            confined_private_dir::{pin_existing_dir_bound, prepare_private_child_bound},
+            sqlite_paths::is_shared_canonical_dir,
+        },
+    };
 
     const FILE_LIST_DIRECTORY: u32 = 0x0001;
     const FILE_READ_ATTRIBUTES: u32 = 0x0080;
@@ -632,67 +703,12 @@ mod platform {
     pub(super) fn pin_workspace_and_prepare_oms(
         canon_ws: &Path,
         oms_component: &str,
-        oms_abs: &Path,
+        _oms_abs: &Path,
     ) -> Result<PinnedWorkspaceOms, SecurityError> {
-        let ws_pin = open_windows_dir_pin(canon_ws).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "failed pinning workspace root `{}`: {io_err}",
-                canon_ws.display()
-            ))
-        })?;
-        verify_windows_dir_handle(&ws_pin, canon_ws, "workspace root")?;
-        verify_canonical_unchanged(canon_ws, "workspace root")?;
-        let ws_confined = ConfinedRoot::open(canon_ws)?;
-
-        let oms_pin = match open_windows_dir_pin(oms_abs) {
-            Ok(pin) => pin,
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                // `ws_pin` locks `canon_ws` and all its ancestors against rename/delete while
-                // `CreateDirectoryW` creates direct child `.oms` with an owner-only `OICI` ACL.
-                private::create_dir_all(oms_abs).map_err(|io_err| {
-                    SecurityError::PathViolation(format!(
-                        "failed creating private `.oms` directory `{}`: {io_err}",
-                        oms_abs.display()
-                    ))
-                })?;
-                open_windows_dir_pin(oms_abs).map_err(|io_err| {
-                    SecurityError::PathViolation(format!(
-                        "failed pinning `.oms` directory `{}` after creation: {io_err}",
-                        oms_abs.display()
-                    ))
-                })?
-            }
-            Err(err) => {
-                return Err(SecurityError::PathViolation(format!(
-                    "failed opening `.oms` directory `{}`: {err}",
-                    oms_abs.display()
-                )));
-            }
-        };
-        verify_windows_dir_handle(&oms_pin, oms_abs, "SQLite `.oms` directory")?;
-        let oms_stat = ws_confined.stat_entry(oms_component)?;
-        if oms_stat.kind != EntryKind::Directory {
-            return Err(SecurityError::PathViolation(format!(
-                "SQLite `.oms` directory `{}` must be a real directory",
-                oms_abs.display()
-            )));
-        }
-        verify_canonical_unchanged(oms_abs, "SQLite `.oms` directory")?;
-        if !is_shared_canonical_dir(oms_abs) {
-            private::check_owner_only(oms_abs).map_err(|io_err| {
-                SecurityError::PathViolation(format!(
-                    "untrusted `.oms` directory `{}`: {io_err}",
-                    oms_abs.display()
-                ))
-            })?;
-        }
-        let oms_confined = ConfinedRoot::open(oms_abs)?;
-        drop(oms_pin);
-        drop(ws_pin);
-
+        let bound = prepare_private_child_bound(canon_ws, oms_component, None, None, None)?;
         Ok(PinnedWorkspaceOms {
-            ws_confined,
-            oms_confined,
+            ws_confined: bound.parent_confined,
+            oms_confined: bound.child_confined,
         })
     }
 
@@ -747,25 +763,7 @@ mod platform {
     pub(super) fn pin_standalone_parent(
         canon_parent: &Path,
     ) -> Result<ConfinedRoot, SecurityError> {
-        let parent_pin = open_windows_dir_pin(canon_parent).map_err(|io_err| {
-            SecurityError::PathViolation(format!(
-                "failed pinning SQLite parent directory `{}`: {io_err}",
-                canon_parent.display()
-            ))
-        })?;
-        verify_windows_dir_handle(&parent_pin, canon_parent, "SQLite parent directory")?;
-        verify_canonical_unchanged(canon_parent, "SQLite parent directory")?;
-        if !is_shared_canonical_dir(canon_parent) {
-            private::check_owner_only(canon_parent).map_err(|io_err| {
-                SecurityError::PathViolation(format!(
-                    "untrusted SQLite parent directory `{}`: {io_err}",
-                    canon_parent.display()
-                ))
-            })?;
-        }
-        let confined = ConfinedRoot::open(canon_parent)?;
-        drop(parent_pin);
-        Ok(confined)
+        pin_existing_dir_bound(canon_parent, !is_shared_canonical_dir(canon_parent))
     }
 }
 
@@ -971,5 +969,74 @@ mod tests {
         .expect("dangling `.oms` symlink must fail closed");
         assert!(matches!(dangle_err, SecurityError::PathViolation(_)));
         assert!(!tmp.path().join("nonexistent_target").exists());
+    }
+
+    #[test]
+    fn immediate_pre_create_symlink_race_cannot_redirect_outside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo_create");
+        fs::create_dir_all(&ws).unwrap();
+        let outside = tmp.path().join("outside_create");
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let oms_dir = ws.join(".oms");
+
+        let Err(err) = open_confined_store_inner(
+            &oms_dir.join("security/findings.sqlite"),
+            Some(&ws),
+            None,
+            DEFAULT_MAX_WRITE_BYTES,
+            Some(&|stage| {
+                if stage == OpenRaceStage::BeforeOmsCreate {
+                    symlink(&outside, &oms_dir).unwrap();
+                }
+            }),
+        ) else {
+            panic!("symlink planted immediately before `.oms` create must fail closed");
+        };
+        assert!(matches!(err, SecurityError::PathViolation(_)));
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn immediate_pre_harden_swap_only_restricts_open_workspace_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo_harden");
+        let oms_dir = ws.join(".oms");
+        fs::create_dir_all(&oms_dir).unwrap();
+        fs::set_permissions(&oms_dir, fs::Permissions::from_mode(0o770)).unwrap();
+        let outside = tmp.path().join("outside_harden");
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+        let moved_oms = tmp.path().join("moved_oms");
+
+        let Err(err) = open_confined_store_inner(
+            &oms_dir.join("security/findings.sqlite"),
+            Some(&ws),
+            None,
+            DEFAULT_MAX_WRITE_BYTES,
+            Some(&|stage| {
+                if stage == OpenRaceStage::BeforeOmsHarden {
+                    fs::rename(&oms_dir, &moved_oms).unwrap();
+                    symlink(&outside, &oms_dir).unwrap();
+                }
+            }),
+        ) else {
+            panic!("swap immediately before `.oms` harden must fail closed");
+        };
+        assert!(matches!(err, SecurityError::PathViolation(_)));
+        assert_eq!(
+            fs::metadata(&moved_oms).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&outside).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
     }
 }

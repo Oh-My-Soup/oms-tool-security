@@ -6,6 +6,8 @@
 //! to a pinned [`oms_platform_fs_safe::ConfinedRoot`] directory handle with exact pre-write byte
 //! metering against `FsWrite` capability grants.
 
+#[cfg(any(target_os = "macos", windows, test))]
+mod confined_private_dir;
 mod schema;
 mod sqlite_dir;
 mod sqlite_open;
