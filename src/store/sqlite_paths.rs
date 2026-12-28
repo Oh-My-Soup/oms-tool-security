@@ -860,7 +860,12 @@ pub(crate) fn require_regular_or_dir_identity(
     expect_dir: bool,
     label: &str,
 ) -> Result<FileIdentity, SecurityError> {
-    let meta = fs::symlink_metadata(path)?;
+    let meta = fs::symlink_metadata(path).map_err(|io_err| {
+        SecurityError::PathViolation(format!(
+            "unable to inspect {label} `{}` while verifying confinement: {io_err}",
+            path.display()
+        ))
+    })?;
     if meta.file_type().is_symlink() {
         return Err(SecurityError::PathViolation(format!(
             "{label} `{}` must not be a symlink",

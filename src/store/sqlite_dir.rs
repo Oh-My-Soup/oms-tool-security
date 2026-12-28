@@ -485,9 +485,11 @@ mod platform {
         #[cfg(test)] race_hook: Option<&dyn Fn(OpenRaceStage)>,
     ) -> Result<PinnedWorkspaceOms, SecurityError> {
         #[cfg(test)]
-        if let Some(hook) = race_hook {
-            hook(OpenRaceStage::BeforeOmsPrepare);
-        }
+        let after_parent_pin = || {
+            if let Some(hook) = race_hook {
+                hook(OpenRaceStage::BeforeOmsPrepare);
+            }
+        };
         #[cfg(test)]
         let before_create = || {
             if let Some(hook) = race_hook {
@@ -509,6 +511,10 @@ mod platform {
         let bound = prepare_private_child_bound(
             canon_ws,
             oms_component,
+            #[cfg(test)]
+            Some(&after_parent_pin),
+            #[cfg(not(test))]
+            None,
             #[cfg(test)]
             Some(&before_create),
             #[cfg(not(test))]
@@ -705,7 +711,7 @@ mod platform {
         oms_component: &str,
         _oms_abs: &Path,
     ) -> Result<PinnedWorkspaceOms, SecurityError> {
-        let bound = prepare_private_child_bound(canon_ws, oms_component, None, None, None)?;
+        let bound = prepare_private_child_bound(canon_ws, oms_component, None, None, None, None)?;
         Ok(PinnedWorkspaceOms {
             ws_confined: bound.parent_confined,
             oms_confined: bound.child_confined,

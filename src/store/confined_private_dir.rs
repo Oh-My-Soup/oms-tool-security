@@ -21,6 +21,7 @@ pub(crate) struct BoundPrivateDir {
 pub(crate) fn prepare_private_child_bound(
     canonical_parent: &Path,
     child: &str,
+    after_parent_pin: Option<&dyn Fn()>,
     before_create: Option<&dyn Fn()>,
     before_harden: Option<&dyn Fn()>,
     before_confined_open: Option<&dyn Fn()>,
@@ -29,6 +30,9 @@ pub(crate) fn prepare_private_child_bound(
         .map_err(|err| handle_error(canonical_parent, "pin parent", &err))?;
     let parent_confined = ConfinedRoot::open(canonical_parent)?;
     bind_parent_confined(&parent, &parent_confined, canonical_parent)?;
+    if let Some(hook) = after_parent_pin {
+        hook();
+    }
 
     #[cfg(unix)]
     let parent_id = file_identity(parent.unix_identity()?);
@@ -139,7 +143,8 @@ mod tests {
         let workspace = tmp.path().join("workspace-success");
         fs::create_dir(&workspace).unwrap();
 
-        let bound = prepare_private_child_bound(&workspace, ".oms", None, None, None).unwrap();
+        let bound =
+            prepare_private_child_bound(&workspace, ".oms", None, None, None, None).unwrap();
         assert_ne!(bound.parent_id.ino, 0);
         assert_ne!(bound.child_id.ino, 0);
         assert!(bound.parent_confined.stat_entry(".oms").is_ok());
@@ -161,6 +166,7 @@ mod tests {
             ".oms",
             None,
             None,
+            None,
             Some(&|| {
                 fs::rename(&oms_dir, &moved).unwrap();
                 symlink(&outside, &oms_dir).unwrap();
@@ -171,5 +177,36 @@ mod tests {
         assert!(matches!(err, SecurityError::PathViolation(_)));
         assert!(fs::read_dir(&outside).unwrap().next().is_none());
         assert!(fs::read_dir(&moved).unwrap().next().is_none());
+    }
+    #[test]
+    fn parent_pin_hook_precedes_child_prepare_and_detects_workspace_aba_swap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace-parent-swap");
+        fs::create_dir(&workspace).unwrap();
+        let decoy = tmp.path().join("decoy");
+        fs::create_dir_all(decoy.join(".oms")).unwrap();
+        let moved = tmp.path().join("moved-workspace");
+
+        let err = prepare_private_child_bound(
+            &workspace,
+            ".oms",
+            Some(&|| {
+                fs::rename(&workspace, &moved).unwrap();
+                fs::rename(&decoy, &workspace).unwrap();
+            }),
+            None,
+            None,
+            None,
+        )
+        .err()
+        .expect("workspace ABA swap after parent pin must fail cross-handle binding");
+        assert!(matches!(err, SecurityError::PathViolation(_)));
+        assert!(
+            fs::read_dir(workspace.join(".oms"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        assert!(moved.join(".oms").is_dir());
     }
 }
