@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use oms_platform_fs_safe::ConfinedRoot;
-use oms_security_private_dir::{PinnedParent, same_file};
+use oms_platform_private_dir::{PinnedParent, same_file};
 
 #[cfg(unix)]
 use super::sqlite_paths::FileIdentity;

@@ -23,7 +23,7 @@ Supported `action` values:
 
 ## Security Invariants
 
-- `#![forbid(unsafe_code)]` across library and binary targets.
+- `#![forbid(unsafe_code)]` across library and binary targets; descriptor-relative OS FFI is owned by the reviewed `oms-platform-private-dir` platform TCB crate.
 - **Fail-closed capability enforcement**: every action rejects empty or insufficient `granted_capabilities` with `CapabilityDenied`.
 - **Handle-confined SQLite persistence**: `FindingStore` runs SQLite strictly in memory and persists complete serialized database images atomically through a pinned `ConfinedRoot` directory handle (preserving macOS `/var -> /private/var` compatibility, enforcing Unix `0o600` private-seed permissions, rejecting symlinked workspace subdirectories, database files, and `-wal`/`-shm`/`-journal` sidecars, eliminating ambient SQLite opens and `-wal`/`-shm` sidecars, and metering exact serialized disk bytes against `FsWrite` grants before writing).
 - **Mandatory redaction**: all SARIF 2.1.0 exports and outbound cloud payloads pass through `oms-redaction-kernel`.

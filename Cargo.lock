@@ -465,11 +465,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "oms-platform-private-dir"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "oms-platform-user",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "oms-platform-user"
 version = "0.1.0"
 dependencies = [
  "getrandom",
  "libc",
+ "sha2",
+ "subtle",
+ "thiserror",
  "tokio",
  "windows-sys 0.61.2",
  "zeroize",
@@ -496,15 +508,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "oms-security-private-dir"
-version = "0.1.0"
-dependencies = [
- "libc",
- "oms-platform-user",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "oms-tool-security"
 version = "0.1.0"
 dependencies = [
@@ -512,10 +515,10 @@ dependencies = [
  "hex",
  "oms-contracts",
  "oms-platform-fs-safe",
+ "oms-platform-private-dir",
  "oms-platform-user",
  "oms-redaction-kernel",
  "oms-sdk",
- "oms-security-private-dir",
  "oms-wire",
  "percent-encoding",
  "rusqlite",
@@ -921,6 +924,12 @@ name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+
+[[package]]
+name = "subtle"
+version = "2.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "syn"

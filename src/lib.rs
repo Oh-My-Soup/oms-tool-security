@@ -3,7 +3,8 @@
 //! `B5`).
 //!
 //! # Security Guarantees
-//! - `#![forbid(unsafe_code)]` across library and binary targets (`CS-15`, `CS-64`).
+//! - `#![forbid(unsafe_code)]` across library and binary targets (`CS-15`, `CS-64`); the
+//!   descriptor-relative OS FFI lives in the reviewed `oms-platform-private-dir` platform TCB.
 //! - **Fail-closed capability enforcement (`CS-34`, `R13`)**: every [`SecurityScanTool`] action
 //!   rejects empty or insufficient `granted_capabilities` with [`oms_sdk::SdkError::CapabilityDenied`].
 //! - **Handle-confined SQLite persistence (`CS-48`, `CS-49`)**: [`FindingStore`] executes SQLite
