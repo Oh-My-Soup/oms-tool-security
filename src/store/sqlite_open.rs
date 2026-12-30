@@ -95,7 +95,10 @@ pub(crate) struct ConfinedStorage {
 /// The operating system releases ownership automatically when this handle is dropped or the
 /// process exits. The file itself remains persistent and its contents never determine ownership.
 pub(crate) struct ConfinedLockGuard<'store> {
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(
+        windows,
+        allow(dead_code, reason = "the file handle itself owns the Windows lock")
+    )]
     lock_file: File,
     _process_guard: MutexGuard<'store, ()>,
 }
