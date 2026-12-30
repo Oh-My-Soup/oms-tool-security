@@ -6,6 +6,8 @@
 //! [`SecretScrubber`] before emission so registered secret literals, credential tokens, private
 //! keys, and private provenance metadata never leak.
 
+#[cfg(test)]
+use std::fmt::Write as _;
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt,
