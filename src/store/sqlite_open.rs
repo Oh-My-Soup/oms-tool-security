@@ -253,7 +253,7 @@ impl ConfinedStorage {
                 let ws_file = anchor
                     .ws_confined
                     .open_file_readonly(&anchor.ws_rel_lock_path)?;
-                if file_identity(&guard.lock_file)? != file_identity(&ws_file)? {
+                if file_identity(&guard._lock_file)? != file_identity(&ws_file)? {
                     return Err(SecurityError::PathViolation(format!(
                         "SQLite lockfile inode mismatch for `{}`",
                         anchor.ws_rel_lock_path
