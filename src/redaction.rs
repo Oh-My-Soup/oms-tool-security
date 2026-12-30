@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    fmt::{self, Write as _},
+    fmt,
 };
 
 use oms_redaction_kernel::{LiteralRule, redact_multi_whole_exec};
@@ -1005,7 +1005,7 @@ mod tests {
     fn repeated_truncated_pem_scanning_advances_monotonically() {
         let mut input = String::new();
         for idx in 0..4_000usize {
-            let _ = write!(input, "-----BEGIN PRIVATE KEY-----\nKEYBODY{idx:08}\n");
+            write!(input, "-----BEGIN PRIVATE KEY-----\nKEYBODY{idx:08}\n").unwrap();
         }
         let output = SecretScrubber::new().scrub_text(&input).unwrap();
         assert!(!output.contains("KEYBODY"));
