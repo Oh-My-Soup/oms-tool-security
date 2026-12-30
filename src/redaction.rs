@@ -8,7 +8,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    fmt,
+    fmt::{self, Write as _},
 };
 
 use oms_redaction_kernel::{LiteralRule, redact_multi_whole_exec};
@@ -424,21 +424,17 @@ fn redact_rule_union(input: &[u8], rules: &[LiteralRule]) -> Result<Vec<u8>, Sec
     }
 
     let mut pending = VecDeque::new();
-    let root_children: Vec<usize> = nodes
-        .first()
-        .map(|root| root.transitions.values().copied().collect())
-        .unwrap_or_default();
+    let root_children: Vec<usize> = nodes.first().map_or_else(Vec::new, |root| {
+        root.transitions.values().copied().collect()
+    });
     pending.extend(root_children);
     while let Some(state) = pending.pop_front() {
-        let transitions: Vec<(u8, usize)> = nodes
-            .get(state)
-            .map(|node| {
-                node.transitions
-                    .iter()
-                    .map(|(byte, target)| (*byte, *target))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let transitions: Vec<(u8, usize)> = nodes.get(state).map_or_else(Vec::new, |node| {
+            node.transitions
+                .iter()
+                .map(|(byte, target)| (*byte, *target))
+                .collect()
+        });
         for (byte, target) in transitions {
             pending.push_back(target);
             let mut fallback = nodes.get(state).map_or(0, |node| node.failure);
@@ -457,8 +453,7 @@ fn redact_rule_union(input: &[u8], rules: &[LiteralRule]) -> Result<Vec<u8>, Sec
                 .unwrap_or(0);
             let inherited = nodes
                 .get(failure)
-                .map(|node| node.matched_lengths.clone())
-                .unwrap_or_default();
+                .map_or_else(Vec::new, |node| node.matched_lengths.clone());
             if let Some(node) = nodes.get_mut(target) {
                 node.failure = failure;
                 for matched_len in inherited {
@@ -1010,7 +1005,7 @@ mod tests {
     fn repeated_truncated_pem_scanning_advances_monotonically() {
         let mut input = String::new();
         for idx in 0..4_000usize {
-            input.push_str(&format!("-----BEGIN PRIVATE KEY-----\nKEYBODY{idx:08}\n"));
+            let _ = write!(input, "-----BEGIN PRIVATE KEY-----\nKEYBODY{idx:08}\n");
         }
         let output = SecretScrubber::new().scrub_text(&input).unwrap();
         assert!(!output.contains("KEYBODY"));

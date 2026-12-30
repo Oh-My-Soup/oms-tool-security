@@ -674,16 +674,16 @@ fn scan_file_batch(
             }
         }
 
-        let text = match std::str::from_utf8(&bounded.bytes) {
-            Ok(valid) => std::borrow::Cow::Borrowed(valid),
-            Err(_) => {
+        let text = std::str::from_utf8(&bounded.bytes).map_or_else(
+            |_| {
                 acc.undecodable_file_count = acc.undecodable_file_count.saturating_add(1);
                 if acc.undecodable_paths.len() < MAX_DEFERRED_PATHS {
                     acc.undecodable_paths.push(rel_path.clone());
                 }
                 String::from_utf8_lossy(&bounded.bytes)
-            }
-        };
+            },
+            std::borrow::Cow::Borrowed,
+        );
 
         for (line_idx, raw_line) in text.lines().enumerate() {
             if line_idx.is_multiple_of(CANCEL_POLL_LINE_INTERVAL) {
