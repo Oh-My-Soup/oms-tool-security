@@ -95,7 +95,7 @@ pub(crate) struct ConfinedStorage {
 /// The operating system releases ownership automatically when this handle is dropped or the
 /// process exits. The file itself remains persistent and its contents never determine ownership.
 pub(crate) struct ConfinedLockGuard<'store> {
-    lock_file: File,
+    _lock_file: File,
     _process_guard: MutexGuard<'store, ()>,
 }
 
@@ -203,7 +203,7 @@ impl ConfinedStorage {
         }
 
         let guard = ConfinedLockGuard {
-            lock_file,
+            _lock_file: lock_file,
             _process_guard: process_guard,
         };
         self.verify_lock_binding(&guard)?;
@@ -229,13 +229,15 @@ impl ConfinedStorage {
         #[cfg(unix)]
         {
             let current_file = self.storage_root.open_file_readonly(&self.rel_lock_path)?;
-            if file_identity(&guard.lock_file)? != file_identity(&current_file)? {
+            if file_identity(&guard._lock_file)? != file_identity(&current_file)? {
                 return Err(SecurityError::PathViolation(format!(
                     "SQLite advisory lock file `{}` was replaced after locking",
                     self.rel_lock_path
                 )));
             }
         }
+        #[cfg(windows)]
+        let _ = guard;
         if let Some(anchor) = &self.workspace_anchor {
             let workspace_observed = anchor
                 .ws_confined
