@@ -13,8 +13,8 @@
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{ErrorKind, Read},
+    fs::{self, File, TryLockError},
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
@@ -188,20 +188,17 @@ impl ConfinedStorage {
         loop {
             match lock_file.try_lock() {
                 Ok(()) => break,
-                Err(err)
-                    if err.kind() == ErrorKind::WouldBlock
-                        && start.elapsed() < LOCK_ACQUIRE_TIMEOUT =>
-                {
+                Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_ACQUIRE_TIMEOUT => {
                     thread::sleep(backoff);
                     backoff = (backoff.saturating_mul(2)).min(LOCK_POLL_MAX);
                 }
-                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                Err(TryLockError::WouldBlock) => {
                     return Err(SecurityError::TimedOut(format!(
                         "timed out waiting for exclusive finding store lock `{}`",
                         self.rel_lock_path
                     )));
                 }
-                Err(err) => return Err(SecurityError::Io(err)),
+                Err(TryLockError::Error(err)) => return Err(SecurityError::Io(err)),
             }
         }
 
