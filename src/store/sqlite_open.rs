@@ -28,10 +28,10 @@ use oms_platform_fs_safe::{ConfinedRoot, EntryKind, FsSafeError};
 use rusqlite::{Connection, MAIN_DB};
 use sha2::{Digest, Sha256};
 
-#[cfg(all(test, unix))]
-use super::sqlite_paths::OpenRaceStage;
 #[cfg(unix)]
 use super::sqlite_paths::FileIdentity;
+#[cfg(all(test, unix))]
+use super::sqlite_paths::OpenRaceStage;
 use super::{
     schema,
     sqlite_paths::{
