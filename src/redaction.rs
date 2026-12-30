@@ -521,9 +521,11 @@ fn redact_rule_union(input: &[u8], rules: &[LiteralRule]) -> Result<Vec<u8>, Sec
         output.extend_from_slice(marker);
         cursor = end;
     }
-    output.extend_from_slice(input.get(cursor..).ok_or_else(|| {
-        SecurityError::Redaction("invalid final redaction span".to_owned())
-    })?);
+    output.extend_from_slice(
+        input
+            .get(cursor..)
+            .ok_or_else(|| SecurityError::Redaction("invalid final redaction span".to_owned()))?,
+    );
     Ok(output)
 }
 
@@ -1008,9 +1010,7 @@ mod tests {
     fn repeated_truncated_pem_scanning_advances_monotonically() {
         let mut input = String::new();
         for idx in 0..4_000usize {
-            input.push_str(&format!(
-                "-----BEGIN PRIVATE KEY-----\nKEYBODY{idx:08}\n"
-            ));
+            input.push_str(&format!("-----BEGIN PRIVATE KEY-----\nKEYBODY{idx:08}\n"));
         }
         let output = SecretScrubber::new().scrub_text(&input).unwrap();
         assert!(!output.contains("KEYBODY"));

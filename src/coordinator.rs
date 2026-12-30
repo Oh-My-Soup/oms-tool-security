@@ -174,8 +174,9 @@ impl SecurityCoordinatorConfig {
     /// Create a default configuration anchored at `workspace_root`.
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         let scan_limits = StaticScanLimits::default();
-        let runner: Arc<dyn SecurityScanRunner> =
-            Arc::new(ConfinedStaticScanRunner { limits: scan_limits });
+        let runner: Arc<dyn SecurityScanRunner> = Arc::new(ConfinedStaticScanRunner {
+            limits: scan_limits,
+        });
         Self {
             workspace_root: workspace_root.into(),
             db_path: None,
@@ -227,10 +228,7 @@ impl SecurityCoordinator {
     }
 
     /// Construct a [`SecurityCoordinator`] bound to an already-opened [`FindingStore`].
-    pub fn with_store(
-        mut config: SecurityCoordinatorConfig,
-        store: Arc<FindingStore>,
-    ) -> Self {
+    pub fn with_store(mut config: SecurityCoordinatorConfig, store: Arc<FindingStore>) -> Self {
         configure_default_runner(&mut config);
         Self {
             config,

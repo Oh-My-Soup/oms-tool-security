@@ -967,9 +967,7 @@ fn decode_page_envelope<'value>(
         Some(_) => {
             return Err(SecurityError::CloudApi {
                 status: None,
-                message: format!(
-                    "{context} field `next_cursor` must be absent, null, or a string"
-                ),
+                message: format!("{context} field `next_cursor` must be absent, null, or a string"),
             });
         }
     };
@@ -981,13 +979,11 @@ fn checked_detail_budget(
     response_bytes: usize,
     maximum_bytes: usize,
 ) -> Result<usize, SecurityError> {
-    let aggregate = retained_bytes
-        .checked_add(response_bytes)
-        .ok_or_else(|| {
-            SecurityError::LimitExceeded(
-                "aggregate cloud finding detail byte count overflowed".to_owned(),
-            )
-        })?;
+    let aggregate = retained_bytes.checked_add(response_bytes).ok_or_else(|| {
+        SecurityError::LimitExceeded(
+            "aggregate cloud finding detail byte count overflowed".to_owned(),
+        )
+    })?;
     if aggregate > maximum_bytes {
         return Err(SecurityError::LimitExceeded(format!(
             "aggregate cloud finding detail size {aggregate} bytes exceeds maximum {maximum_bytes} bytes"

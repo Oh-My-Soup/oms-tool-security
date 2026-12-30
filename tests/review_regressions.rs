@@ -3695,11 +3695,12 @@ async fn final_configured_scan_limits_drive_the_default_runner() {
         .get_scan(&snapshot.scan_id)
         .unwrap()
         .unwrap();
-    assert!(scan
-        .coverage
-        .deferred
-        .iter()
-        .any(|item| item.id == "file-limit-exceeded"));
+    assert!(
+        scan.coverage
+            .deferred
+            .iter()
+            .any(|item| item.id == "file-limit-exceeded")
+    );
 }
 
 #[tokio::test]
@@ -3748,7 +3749,12 @@ async fn custom_database_and_companion_paths_are_excluded_from_plans_and_scan_in
         "state/custom.sqlite-shm",
         "state/custom.sqlite-journal",
     ] {
-        assert!(plan.target.exclude_paths.iter().any(|path| path == artifact));
+        assert!(
+            plan.target
+                .exclude_paths
+                .iter()
+                .any(|path| path == artifact)
+        );
     }
     let snapshot = coordinator
         .start(
@@ -3798,7 +3804,11 @@ async fn non_utf8_source_records_deferred_coverage_and_cannot_complete() {
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path().join("repo");
     std::fs::create_dir_all(&ws).unwrap();
-    std::fs::write(ws.join("invalid.rs"), b"eval(user_input);\n\xff\xfe\n".as_slice()).unwrap();
+    std::fs::write(
+        ws.join("invalid.rs"),
+        b"eval(user_input);\n\xff\xfe\n".as_slice(),
+    )
+    .unwrap();
 
     let coordinator = SecurityCoordinator::new_lazy(SecurityCoordinatorConfig::new(&ws));
     let plan = coordinator
@@ -3818,11 +3828,12 @@ async fn non_utf8_source_records_deferred_coverage_and_cannot_complete() {
         .get_scan(&snapshot.scan_id)
         .unwrap()
         .unwrap();
-    assert!(scan
-        .coverage
-        .deferred
-        .iter()
-        .any(|item| item.id == "unsupported-text-encoding"));
+    assert!(
+        scan.coverage
+            .deferred
+            .iter()
+            .any(|item| item.id == "unsupported-text-encoding")
+    );
 }
 
 #[test]
@@ -3848,7 +3859,10 @@ fn process_crash_lock_reacquisition_uses_os_ownership_not_pid_text() {
         .env(CHILD_ENV, &lock_path)
         .status()
         .unwrap();
-    assert!(!status.success(), "child must terminate while owning the lock");
+    assert!(
+        !status.success(),
+        "child must terminate while owning the lock"
+    );
 
     store
         .put_bundle(&build_sample_bundle(

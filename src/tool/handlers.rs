@@ -34,9 +34,7 @@ impl SecurityScanTool {
         write_meter: Option<Arc<WriteByteMeter>>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         match input.action {
-            SecurityScanAction::Preflight => {
-                self.handle_preflight(&input, ctx, write_meter).await
-            }
+            SecurityScanAction::Preflight => self.handle_preflight(&input, ctx, write_meter).await,
             SecurityScanAction::Start => {
                 self.handle_start(&input, invocation, ctx, write_meter)
                     .await
