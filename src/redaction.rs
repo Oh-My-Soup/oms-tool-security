@@ -1,14 +1,17 @@
-//! Mandatory secret redaction and private-metadata scrubbing (`CS-55`) backed by the
-//! Verus-verified [`oms_redaction_kernel`] (`VerifiedMultiLiteralRedactor`,
-//! `redact_multi_whole_exec`).
+//! Mandatory secret redaction and private-metadata scrubbing (`CS-55`) using a merged span union
+//! for combined explicit/detected secrets and the Verus-verified [`oms_redaction_kernel`] for
+//! explicit-only redaction (`redact_multi_whole_exec`).
 //!
 //! All SARIF 2.1.0 exports, cloud API request payloads, and error excerpts pass through
 //! [`SecretScrubber`] before emission so registered secret literals, credential tokens, private
 //! keys, and private provenance metadata never leak.
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt,
+};
 
-use oms_redaction_kernel::{LiteralRule, VerifiedMultiLiteralRedactor, redact_multi_whole_exec};
+use oms_redaction_kernel::{LiteralRule, redact_multi_whole_exec};
 
 use crate::{
     error::SecurityError,
@@ -23,9 +26,6 @@ pub const MAX_SECRET_PATTERN_BYTES: usize = 16 * 1024;
 
 /// Maximum number of explicit literal secret rules registered on a [`SecretScrubber`] (`CS-37`).
 pub const MAX_REGISTERED_SECRETS: usize = 512;
-
-/// Number of detected literal rules applied per bounded `oms-redaction-kernel` pass.
-const DETECTED_RULE_BATCH_SIZE: usize = 256;
 
 /// Hard ceiling on total detected rules per single payload before failing closed (`CS-37`).
 const MAX_DETECTED_RULES_TOTAL: usize = 8_192;
@@ -166,26 +166,16 @@ impl SecretScrubber {
         Ok(())
     }
 
-    /// Scrub `input` bytes using `oms_redaction_kernel::VerifiedMultiLiteralRedactor` combining
-    /// explicitly registered literals with deterministically extracted credential spans in bounded
-    /// kernel passes (failing closed rather than ever silently dropping detected secrets).
+    /// Scrub `input` bytes by collecting explicit and detected secret spans against the original
+    /// bytes, merging their union, and replacing each merged span exactly once. Detecting before
+    /// mutation prevents a shorter explicit literal from exposing the suffix of an overlapping
+    /// automatically detected credential.
     pub fn scrub_bytes(&self, input: &[u8]) -> Result<Vec<u8>, SecurityError> {
-        let mut current = if self.explicit_rules.is_empty() {
-            input.to_vec()
-        } else {
-            apply_kernel_batch(&self.explicit_rules, input)?
-        };
-
         let mut detected_rules = Vec::new();
-        collect_detected_secret_rules(&current, &mut detected_rules)?;
-        if detected_rules.is_empty() {
-            return Ok(current);
-        }
-
-        for batch in detected_rules.chunks(DETECTED_RULE_BATCH_SIZE) {
-            current = apply_kernel_batch(batch, &current)?;
-        }
-        Ok(current)
+        collect_detected_secret_rules(input, &mut detected_rules)?;
+        let mut rules = self.explicit_rules.clone();
+        rules.extend(detected_rules);
+        redact_rule_union(input, &rules)
     }
 
     /// Scrub UTF-8 text via [`Self::scrub_bytes`].
@@ -387,23 +377,154 @@ pub fn is_private_metadata_key(key: &str) -> bool {
     PRIVATE_METADATA_KEYS.contains(&normalized.as_str())
 }
 
-fn apply_kernel_batch(rules: &[LiteralRule], input: &[u8]) -> Result<Vec<u8>, SecurityError> {
+#[derive(Default)]
+struct RedactionMatcherNode {
+    transitions: BTreeMap<u8, usize>,
+    failure: usize,
+    matched_lengths: Vec<usize>,
+}
+
+fn redact_rule_union(input: &[u8], rules: &[LiteralRule]) -> Result<Vec<u8>, SecurityError> {
     if rules.is_empty() {
         return Ok(input.to_vec());
     }
-    let max_len = rules
-        .iter()
-        .map(|rule| rule.pattern.len())
-        .max()
-        .unwrap_or(1)
-        .max(1);
-    let mut redactor = VerifiedMultiLiteralRedactor::new(rules.to_vec(), max_len)?;
-    let mut out = Vec::with_capacity(input.len());
-    for chunk in input.chunks(4096) {
-        out.extend_from_slice(&redactor.push_chunk(chunk));
+    let mut nodes = vec![RedactionMatcherNode::default()];
+    for rule in rules {
+        if rule.pattern.is_empty() {
+            continue;
+        }
+        let mut state = 0usize;
+        for byte in &rule.pattern {
+            let next = nodes
+                .get(state)
+                .and_then(|node| node.transitions.get(byte))
+                .copied();
+            state = if let Some(existing) = next {
+                existing
+            } else {
+                let created = nodes.len();
+                nodes.push(RedactionMatcherNode::default());
+                nodes
+                    .get_mut(state)
+                    .ok_or_else(|| {
+                        SecurityError::Redaction("invalid redaction matcher state".to_owned())
+                    })?
+                    .transitions
+                    .insert(*byte, created);
+                created
+            };
+        }
+        let matched_lengths = &mut nodes
+            .get_mut(state)
+            .ok_or_else(|| SecurityError::Redaction("invalid redaction matcher state".to_owned()))?
+            .matched_lengths;
+        if !matched_lengths.contains(&rule.pattern.len()) {
+            matched_lengths.push(rule.pattern.len());
+        }
     }
-    out.extend_from_slice(&redactor.finish());
-    Ok(out)
+
+    let mut pending = VecDeque::new();
+    let root_children: Vec<usize> = nodes
+        .first()
+        .map(|root| root.transitions.values().copied().collect())
+        .unwrap_or_default();
+    pending.extend(root_children);
+    while let Some(state) = pending.pop_front() {
+        let transitions: Vec<(u8, usize)> = nodes
+            .get(state)
+            .map(|node| {
+                node.transitions
+                    .iter()
+                    .map(|(byte, target)| (*byte, *target))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (byte, target) in transitions {
+            pending.push_back(target);
+            let mut fallback = nodes.get(state).map_or(0, |node| node.failure);
+            while fallback != 0
+                && nodes
+                    .get(fallback)
+                    .and_then(|node| node.transitions.get(&byte))
+                    .is_none()
+            {
+                fallback = nodes.get(fallback).map_or(0, |node| node.failure);
+            }
+            let failure = nodes
+                .get(fallback)
+                .and_then(|node| node.transitions.get(&byte))
+                .copied()
+                .unwrap_or(0);
+            let inherited = nodes
+                .get(failure)
+                .map(|node| node.matched_lengths.clone())
+                .unwrap_or_default();
+            if let Some(node) = nodes.get_mut(target) {
+                node.failure = failure;
+                for matched_len in inherited {
+                    if !node.matched_lengths.contains(&matched_len) {
+                        node.matched_lengths.push(matched_len);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    let mut state = 0usize;
+    for (index, byte) in input.iter().copied().enumerate() {
+        while state != 0
+            && nodes
+                .get(state)
+                .and_then(|node| node.transitions.get(&byte))
+                .is_none()
+        {
+            state = nodes.get(state).map_or(0, |node| node.failure);
+        }
+        state = nodes
+            .get(state)
+            .and_then(|node| node.transitions.get(&byte))
+            .copied()
+            .unwrap_or(0);
+        let end = index.saturating_add(1);
+        if let Some(node) = nodes.get(state) {
+            for matched_len in &node.matched_lengths {
+                if let Some(start) = end.checked_sub(*matched_len) {
+                    spans.push((start, end));
+                }
+            }
+        }
+    }
+    if spans.is_empty() {
+        return Ok(input.to_vec());
+    }
+    spans.sort_unstable();
+
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some((_, merged_end)) if start <= *merged_end => {
+                *merged_end = (*merged_end).max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+
+    let marker = REDACTED_MARKER.as_bytes();
+    let mut output = Vec::with_capacity(input.len());
+    let mut cursor = 0usize;
+    for (start, end) in merged {
+        let prefix = input
+            .get(cursor..start)
+            .ok_or_else(|| SecurityError::Redaction("invalid merged redaction span".to_owned()))?;
+        output.extend_from_slice(prefix);
+        output.extend_from_slice(marker);
+        cursor = end;
+    }
+    output.extend_from_slice(input.get(cursor..).ok_or_else(|| {
+        SecurityError::Redaction("invalid final redaction span".to_owned())
+    })?);
+    Ok(output)
 }
 
 fn scrub_string_map(
@@ -460,9 +581,6 @@ fn push_detected_rule(rules: &mut Vec<LiteralRule>, secret: &str) -> Result<(), 
         return Ok(());
     }
     for chunk in bytes.chunks(MAX_SECRET_PATTERN_BYTES) {
-        if rules.iter().any(|rule| rule.pattern.as_slice() == chunk) {
-            continue;
-        }
         if rules.len() >= MAX_DETECTED_RULES_TOTAL {
             return Err(SecurityError::LimitExceeded(format!(
                 "detected secret count exceeds fail-closed redaction ceiling ({MAX_DETECTED_RULES_TOTAL})"
@@ -478,7 +596,7 @@ fn push_detected_rule(rules: &mut Vec<LiteralRule>, secret: &str) -> Result<(), 
 
 fn collect_pem_blocks(text: &str, rules: &mut Vec<LiteralRule>) -> Result<(), SecurityError> {
     let begin_marker = "-----BEGIN ";
-    let end_marker = "PRIVATE KEY-----";
+    let private_key_marker = "PRIVATE KEY-----";
     let mut cursor = 0usize;
     while let Some(rel_start) = text.get(cursor..).and_then(|rest| rest.find(begin_marker)) {
         let start = cursor.saturating_add(rel_start);
@@ -488,50 +606,53 @@ fn collect_pem_blocks(text: &str, rules: &mut Vec<LiteralRule>) -> Result<(), Se
         let header_end = after_begin.find('\n').unwrap_or(after_begin.len());
         let is_private_key_header = after_begin
             .get(..header_end)
-            .is_some_and(|line| line.contains(end_marker));
+            .is_some_and(|line| line.contains(private_key_marker));
         if !is_private_key_header {
             cursor = start.saturating_add(begin_marker.len());
             continue;
         }
 
-        if let Some(end_offset) = after_begin.find("-----END ") {
-            let tail_start = start.saturating_add(end_offset);
-            if let Some(tail) = text.get(tail_start..) {
-                if let Some(close_offset) = tail.find(end_marker) {
-                    let block_end = tail_start
-                        .saturating_add(close_offset)
-                        .saturating_add(end_marker.len());
-                    if let Some(block) = text.get(start..block_end) {
-                        push_detected_rule(rules, block)?;
-                    }
-                    cursor = block_end;
-                    continue;
-                }
-            }
-        }
-
-        // Truncated PEM private key with no `-----END ... PRIVATE KEY-----` trailer:
-        // scrub the header and all contiguous base64/key-body lines fail-closed.
-        let mut trunc_end = start.saturating_add(header_end);
-        while let Some(rest) = text.get(trunc_end..) {
+        let mut block_end = start.saturating_add(header_end);
+        let mut next_cursor = block_end.max(start.saturating_add(begin_marker.len()));
+        let mut line_start = block_end;
+        while let Some(rest) = text.get(line_start..) {
             let Some(after_nl) = rest.strip_prefix('\n') else {
                 break;
             };
             let line_len = after_nl.find('\n').unwrap_or(after_nl.len());
-            let line = after_nl.get(..line_len).unwrap_or("").trim();
-            if line.is_empty()
-                || !line.bytes().all(|byte| {
+            let line = after_nl.get(..line_len).unwrap_or("");
+            let trimmed = line.trim();
+            let absolute_line_start = line_start.saturating_add(1);
+            let absolute_line_end = absolute_line_start.saturating_add(line_len);
+
+            if trimmed.starts_with("-----END ") && trimmed.contains(private_key_marker) {
+                block_end = absolute_line_end;
+                next_cursor = block_end;
+                break;
+            }
+            if trimmed.starts_with(begin_marker) {
+                next_cursor = absolute_line_start;
+                break;
+            }
+            if trimmed.is_empty()
+                || !trimmed.bytes().all(|byte| {
                     byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'-')
                 })
             {
+                next_cursor = absolute_line_start;
                 break;
             }
-            trunc_end = trunc_end.saturating_add(1).saturating_add(line_len);
+            block_end = absolute_line_end;
+            next_cursor = block_end;
+            if line_len == after_nl.len() {
+                break;
+            }
+            line_start = absolute_line_end;
         }
-        if let Some(truncated_block) = text.get(start..trunc_end) {
-            push_detected_rule(rules, truncated_block)?;
+        if let Some(block) = text.get(start..block_end) {
+            push_detected_rule(rules, block)?;
         }
-        cursor = trunc_end.max(start.saturating_add(begin_marker.len()));
+        cursor = next_cursor.max(start.saturating_add(begin_marker.len()));
     }
     Ok(())
 }
@@ -868,5 +989,31 @@ mod tests {
         assert!(SecretScrubber::new().with_secret("").is_err());
         let oversized = vec![b'X'; MAX_SECRET_PATTERN_BYTES + 1];
         assert!(SecretScrubber::new().with_secret(oversized).is_err());
+    }
+
+    #[test]
+    fn overlapping_explicit_assignment_redacts_the_original_union_without_suffix_leak() {
+        let full_secret = "overlapping_assignment_secret_123456";
+        let scrubber = SecretScrubber::new()
+            .with_secret("overlapping_assignment")
+            .unwrap();
+        let output = scrubber
+            .scrub_text(&format!("password={full_secret}"))
+            .unwrap();
+        assert_eq!(output, format!("password={REDACTED_MARKER}"));
+        assert!(!output.contains("_secret_123456"));
+    }
+
+    #[test]
+    fn repeated_truncated_pem_scanning_advances_monotonically() {
+        let mut input = String::new();
+        for idx in 0..4_000usize {
+            input.push_str(&format!(
+                "-----BEGIN PRIVATE KEY-----\nKEYBODY{idx:08}\n"
+            ));
+        }
+        let output = SecretScrubber::new().scrub_text(&input).unwrap();
+        assert!(!output.contains("KEYBODY"));
+        assert_eq!(output.matches(REDACTED_MARKER).count(), 4_000);
     }
 }

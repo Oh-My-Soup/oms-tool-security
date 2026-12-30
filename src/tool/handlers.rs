@@ -34,7 +34,9 @@ impl SecurityScanTool {
         write_meter: Option<Arc<WriteByteMeter>>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         match input.action {
-            SecurityScanAction::Preflight => self.handle_preflight(&input, write_meter.as_deref()),
+            SecurityScanAction::Preflight => {
+                self.handle_preflight(&input, ctx, write_meter).await
+            }
             SecurityScanAction::Start => {
                 self.handle_start(&input, invocation, ctx, write_meter)
                     .await
@@ -83,20 +85,25 @@ impl SecurityScanTool {
         Ok(())
     }
 
-    fn handle_preflight(
+    async fn handle_preflight(
         &self,
         input: &SecurityScanInput,
-        write_meter: Option<&WriteByteMeter>,
+        ctx: &ToolExecutionContext,
+        write_meter: Option<Arc<WriteByteMeter>>,
     ) -> Result<(String, serde_json::Value), SecurityError> {
         let target_req = target_request_from_input(input)?;
-        let plan = self.coordinator.preflight_metered(
-            &SecurityPreflightRequest {
-                target: target_req,
-                knowledge_base_paths: input.knowledge_base_paths.clone().unwrap_or_default(),
-                model: None,
-            },
-            write_meter,
-        )?;
+        let plan = self
+            .coordinator
+            .preflight_metered_async(
+                &SecurityPreflightRequest {
+                    target: target_req,
+                    knowledge_base_paths: input.knowledge_base_paths.clone().unwrap_or_default(),
+                    model: None,
+                },
+                ctx.cancel.clone(),
+                write_meter,
+            )
+            .await?;
         let text = format!(
             "Security plan {} is ready. Fingerprint: {}. Start it with action=start and plan_id={}.",
             plan.id, plan.fingerprint, plan.id

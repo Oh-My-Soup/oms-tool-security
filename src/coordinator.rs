@@ -5,7 +5,7 @@ mod execution;
 pub mod scanner;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
     sync::{
@@ -150,6 +150,7 @@ pub struct SecurityCoordinatorConfig {
     pub scan_limits: StaticScanLimits,
     /// Optional pluggable scan runner (defaults to [`ConfinedStaticScanRunner`]).
     pub runner: Arc<dyn SecurityScanRunner>,
+    default_runner: Arc<dyn SecurityScanRunner>,
     /// Mandatory secret scrubber backed by `oms-redaction-kernel`.
     pub scrubber: SecretScrubber,
     /// Clock used for timestamps and runtime metrics.
@@ -173,6 +174,8 @@ impl SecurityCoordinatorConfig {
     /// Create a default configuration anchored at `workspace_root`.
     pub fn new(workspace_root: impl Into<PathBuf>) -> Self {
         let scan_limits = StaticScanLimits::default();
+        let runner: Arc<dyn SecurityScanRunner> =
+            Arc::new(ConfinedStaticScanRunner { limits: scan_limits });
         Self {
             workspace_root: workspace_root.into(),
             db_path: None,
@@ -182,9 +185,8 @@ impl SecurityCoordinatorConfig {
                 thinking_level: None,
             },
             scan_limits,
-            runner: Arc::new(ConfinedStaticScanRunner {
-                limits: scan_limits,
-            }),
+            runner: Arc::clone(&runner),
+            default_runner: runner,
             scrubber: SecretScrubber::new(),
             clock: Arc::new(SystemClock),
         }
@@ -213,7 +215,8 @@ impl fmt::Debug for SecurityCoordinator {
 impl SecurityCoordinator {
     /// Construct a [`SecurityCoordinator`] with lazy [`FindingStore`] initialization so
     /// zero-capability handshake probes never touch the filesystem.
-    pub fn new_lazy(config: SecurityCoordinatorConfig) -> Self {
+    pub fn new_lazy(mut config: SecurityCoordinatorConfig) -> Self {
+        configure_default_runner(&mut config);
         Self {
             config,
             store: Mutex::new(None),
@@ -224,7 +227,11 @@ impl SecurityCoordinator {
     }
 
     /// Construct a [`SecurityCoordinator`] bound to an already-opened [`FindingStore`].
-    pub fn with_store(config: SecurityCoordinatorConfig, store: Arc<FindingStore>) -> Self {
+    pub fn with_store(
+        mut config: SecurityCoordinatorConfig,
+        store: Arc<FindingStore>,
+    ) -> Self {
+        configure_default_runner(&mut config);
         Self {
             config,
             store: Mutex::new(Some(store)),
@@ -303,6 +310,47 @@ impl SecurityCoordinator {
         let plan = build_plan_for_config(&self.config, request, &CancelSignal::never())?;
         let store = self.store_metered(meter)?;
         store.put_plan_metered(&plan, meter)?;
+        Ok(plan)
+    }
+
+    /// Run preflight planning on the blocking pool while observing invocation cancellation.
+    pub async fn preflight_async(
+        &self,
+        request: &SecurityPreflightRequest,
+        cancel: CancelSignal,
+    ) -> Result<SecurityScanPlan, SecurityError> {
+        self.preflight_metered_async(request, cancel, None).await
+    }
+
+    pub(crate) async fn preflight_metered_async(
+        &self,
+        request: &SecurityPreflightRequest,
+        mut cancel: CancelSignal,
+        meter: Option<Arc<WriteByteMeter>>,
+    ) -> Result<SecurityScanPlan, SecurityError> {
+        if cancel.is_cancelled() {
+            return Err(SecurityError::Cancelled(
+                "security scan preflight cancelled".to_owned(),
+            ));
+        }
+        let config = self.config.clone();
+        let request = request.clone();
+        let worker_cancel = cancel.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            build_plan_for_config(&config, &request, &worker_cancel)
+        });
+        let plan = tokio::select! {
+            result = task => result.map_err(|err| {
+                SecurityError::Store(format!("preflight planning task failed: {err}"))
+            })??,
+            () = cancel.cancelled() => {
+                return Err(SecurityError::Cancelled(
+                    "security scan preflight cancelled".to_owned(),
+                ));
+            }
+        };
+        self.store_metered(meter.as_deref())?
+            .put_plan_metered(&plan, meter.as_deref())?;
         Ok(plan)
     }
 
@@ -766,7 +814,10 @@ fn build_plan_for_config(
     );
 
     let include_paths = normalize_scope_paths(&request.target.include_paths)?;
-    let exclude_paths = normalize_scope_paths(&request.target.exclude_paths)?;
+    let mut exclude_paths = normalize_scope_paths(&request.target.exclude_paths)?;
+    exclude_paths.extend(store_artifact_exclusions(config, &canonical_root)?);
+    exclude_paths.sort();
+    exclude_paths.dedup();
 
     match request.target.kind {
         SecurityTargetKind::ScopedPath if include_paths.is_empty() => {
@@ -888,6 +939,50 @@ fn hash_knowledge_bases(
     }
     refs.sort_by(|lhs, rhs| lhs.path.cmp(&rhs.path));
     Ok(refs)
+}
+
+fn store_artifact_exclusions(
+    config: &SecurityCoordinatorConfig,
+    canonical_root: &Path,
+) -> Result<Vec<String>, SecurityError> {
+    let configured = config
+        .db_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(crate::store::DEFAULT_STORE_RELATIVE_PATH));
+    let relative = if configured.is_absolute() {
+        configured.strip_prefix(canonical_root).map_err(|_| {
+            SecurityError::PathViolation(format!(
+                "SQLite database path `{}` escapes workspace root `{}`",
+                configured.display(),
+                canonical_root.display()
+            ))
+        })?
+    } else {
+        configured.as_path()
+    };
+    let Some(db_path) = repository_relative_path(&relative.to_string_lossy()) else {
+        return Err(SecurityError::PathViolation(format!(
+            "SQLite database path `{}` must be workspace-relative",
+            configured.display()
+        )));
+    };
+    let mut excluded = BTreeSet::new();
+    excluded.insert(db_path.clone());
+    excluded.insert(format!("{db_path}.lock"));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        excluded.insert(format!("{db_path}{suffix}"));
+    }
+    Ok(excluded.into_iter().collect())
+}
+
+fn configure_default_runner(config: &mut SecurityCoordinatorConfig) {
+    if Arc::ptr_eq(&config.runner, &config.default_runner) {
+        let runner: Arc<dyn SecurityScanRunner> = Arc::new(ConfinedStaticScanRunner {
+            limits: config.scan_limits,
+        });
+        config.runner = Arc::clone(&runner);
+        config.default_runner = runner;
+    }
 }
 
 fn compute_config_fingerprint(config: &SecurityCoordinatorConfig) -> String {

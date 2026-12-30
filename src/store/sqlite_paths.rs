@@ -27,7 +27,7 @@ use crate::error::SecurityError;
 /// SQLite companion sidecar suffixes refused whenever pre-planted as symlinks or special files.
 pub(crate) const SQLITE_SIDECAR_SUFFIXES: &[&str] = &["-wal", "-shm", "-journal"];
 
-/// Exclusive lockfile suffix created inside the pinned [`ConfinedRoot`] during mutations.
+/// Persistent advisory-lock file suffix opened through the pinned [`ConfinedRoot`].
 pub(crate) const LOCK_FILE_SUFFIX: &str = ".lock";
 
 /// Shared system directories whose existing permissions must never be tightened.

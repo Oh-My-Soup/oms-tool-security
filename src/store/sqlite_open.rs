@@ -1,22 +1,21 @@
 //! Handle-confined in-memory SQLite storage backed by [`oms_platform_fs_safe::ConfinedRoot`],
-//! depth-1 `.oms` pinning, cross-handle ancestor verification, handle-pinned exclusive lockfiles,
+//! depth-1 `.oms` pinning, cross-handle ancestor verification, handle-confined OS advisory locks,
 //! exact serialized byte metering, SHA-256 snapshot change detection, and Unix `0o600`
 //! private-seed atomic commits (`CS-48`, `CS-49`, `CS-37`).
 //!
 //! SQLite itself runs **exclusively** in memory (`Connection::open_in_memory()` +
 //! `deserialize_read_exact` / `serialize`), so SQLite **never** opens any ambient disk pathname or
 //! creates `-wal`/`-shm` sidecar files on Linux, macOS, or Windows. All filesystem reads,
-//! exclusive lockfile acquisition, and atomic database commits execute strictly relative to a
-//! pinned [`ConfinedRoot`] directory handle (`openat2` / `openat` / `NtCreateFile`).
+//! advisory lock acquisition, and atomic database commits execute strictly relative to a pinned
+//! [`ConfinedRoot`] directory handle (`openat2` / `openat` / `NtCreateFile`).
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::Read,
+    fs::{self, File},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
-    process,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak,
         atomic::{AtomicU64, Ordering},
@@ -44,13 +43,13 @@ use super::{
 };
 use crate::error::SecurityError;
 
-/// Maximum wait duration when contending on the handle-pinned exclusive store lockfile.
+/// Maximum wait duration when contending on the handle-confined OS advisory store lock.
 const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Initial polling backoff when another writer holds the store lockfile.
+/// Initial polling backoff when another writer holds the advisory lock.
 const LOCK_POLL_INITIAL: Duration = Duration::from_millis(2);
 
-/// Maximum polling backoff while waiting for the store lockfile.
+/// Maximum polling backoff while waiting for the advisory lock.
 const LOCK_POLL_MAX: Duration = Duration::from_millis(20);
 
 /// Hard upper bound on serialized SQLite image bytes loaded from disk (`32 MiB`, `CS-37`).
@@ -59,8 +58,9 @@ pub(crate) const HARD_MAX_STORED_DB_BYTES: usize = 32 * 1024 * 1024;
 /// Hard upper bound on serialized SQLite image bytes as `u64`.
 const HARD_MAX_STORED_DB_BYTES_U64: u64 = 32 * 1024 * 1024;
 
-/// Monotonic nonce generator for cross-handle lockfile identity proofs.
-static NEXT_LOCK_NONCE: AtomicU64 = AtomicU64::new(1);
+/// Stable contents of the persistent file whose ownership is enforced exclusively by the OS lock
+/// held on its open handle. PID text is deliberately not used for ownership or stale recovery.
+const ADVISORY_LOCK_CONTENTS: &[u8] = b"oms-security-advisory-lock\n";
 
 /// Weak registry of per-path in-process store locks serializing threads in the same process
 /// without leaking memory after stores are dropped.
@@ -90,24 +90,13 @@ pub(crate) struct ConfinedStorage {
     process_lock: Arc<Mutex<()>>,
 }
 
-/// Held while an exclusive handle-pinned lockfile is active on disk.
+/// Held while an exclusive OS advisory lock is active on a handle-confined lock file.
 ///
-/// Dropping this guard unlinks the lockfile strictly relative to the pinned [`ConfinedRoot`]
-/// before releasing the in-process store mutex.
+/// The operating system releases ownership automatically when this handle is dropped or the
+/// process exits. The file itself remains persistent and its contents never determine ownership.
 pub(crate) struct ConfinedLockGuard<'store> {
-    storage: &'store ConfinedStorage,
-    lock_token: Vec<u8>,
+    lock_file: File,
     _process_guard: MutexGuard<'store, ()>,
-}
-
-impl Drop for ConfinedLockGuard<'_> {
-    fn drop(&mut self) {
-        drop(
-            self.storage
-                .storage_root
-                .remove_file(&self.storage.rel_lock_path),
-        );
-    }
 }
 
 /// Bundled metering and ceiling parameters for [`ConfinedStorage::commit_connection_under_lock`].
@@ -151,8 +140,8 @@ impl ConfinedStorage {
         )
     }
 
-    /// Acquire the in-process mutex and handle-pinned exclusive lockfile, proving cross-handle
-    /// directory identity (Linux, macOS, Windows) and metering lockfile bytes against `meter`.
+    /// Acquire the in-process mutex and an exclusive OS advisory lock on a handle-confined file,
+    /// proving cross-handle directory identity and metering its one-time creation.
     pub(crate) fn acquire_exclusive_lock(
         &self,
         meter: Option<&WriteByteMeter>,
@@ -165,68 +154,96 @@ impl ConfinedStorage {
             .unwrap_or_else(PoisonError::into_inner);
         self.verify_confinement()?;
 
-        let nonce = NEXT_LOCK_NONCE.fetch_add(1, Ordering::Relaxed);
-        let token = format!("oms-sec-lock:{}:{nonce}\n", process::id()).into_bytes();
-        let token_len = u64::try_from(token.len()).unwrap_or(u64::MAX);
-        if token_len > store_max_bytes {
-            return Err(SecurityError::LimitExceeded(format!(
-                "store lockfile size {token_len} bytes exceeds store write budget {store_max_bytes} bytes"
-            )));
-        }
-        if let Some(active_meter) = meter {
-            active_meter.try_reserve(token_len, "SQLite store lockfile")?;
-        }
-
-        let start = Instant::now();
-        let mut backoff = LOCK_POLL_INITIAL;
-        loop {
-            verify_handle_regular_or_missing(&self.storage_root, &self.rel_lock_path, false)?;
+        verify_handle_regular_or_missing(&self.storage_root, &self.rel_lock_path, false)?;
+        if matches!(
+            self.storage_root.stat_entry(&self.rel_lock_path),
+            Err(FsSafeError::NotFound { .. })
+        ) {
+            let byte_len = u64::try_from(ADVISORY_LOCK_CONTENTS.len()).unwrap_or(u64::MAX);
+            if byte_len > store_max_bytes {
+                return Err(SecurityError::LimitExceeded(format!(
+                    "store lock file size {byte_len} bytes exceeds store write budget {store_max_bytes} bytes"
+                )));
+            }
+            if let Some(active_meter) = meter {
+                active_meter.try_reserve(byte_len, "SQLite store lock file")?;
+            }
             match self.storage_root.write_file_atomic(
                 &self.rel_lock_path,
-                &token,
+                ADVISORY_LOCK_CONTENTS,
                 self.create_parents_on_write,
                 false,
             ) {
+                Ok(()) => {
+                    total_written.fetch_add(byte_len, Ordering::AcqRel);
+                }
+                Err(FsSafeError::AlreadyExists { .. }) => {}
+                Err(err) => return Err(SecurityError::from(err)),
+            }
+        }
+
+        let lock_file = self.storage_root.open_file_readonly(&self.rel_lock_path)?;
+        let start = Instant::now();
+        let mut backoff = LOCK_POLL_INITIAL;
+        loop {
+            match lock_file.try_lock() {
                 Ok(()) => break,
-                Err(FsSafeError::AlreadyExists { .. })
-                    if start.elapsed() < LOCK_ACQUIRE_TIMEOUT =>
+                Err(err)
+                    if err.kind() == ErrorKind::WouldBlock
+                        && start.elapsed() < LOCK_ACQUIRE_TIMEOUT =>
                 {
                     thread::sleep(backoff);
                     backoff = (backoff.saturating_mul(2)).min(LOCK_POLL_MAX);
                 }
-                Err(FsSafeError::AlreadyExists { .. }) => {
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     return Err(SecurityError::TimedOut(format!(
                         "timed out waiting for exclusive finding store lock `{}`",
                         self.rel_lock_path
                     )));
                 }
-                Err(err) => return Err(SecurityError::from(err)),
+                Err(err) => return Err(SecurityError::Io(err)),
             }
         }
-        total_written.fetch_add(token_len, Ordering::AcqRel);
 
         let guard = ConfinedLockGuard {
-            storage: self,
-            lock_token: token,
+            lock_file,
             _process_guard: process_guard,
         };
         self.verify_lock_binding(&guard)?;
         Ok(guard)
     }
 
-    /// Verify that the lockfile created inside `storage_root` is the exact same inode and byte
-    /// sequence visible from `ws_confined` (without traversing any symlink/junction on Linux,
-    /// macOS, or Windows).
+    /// Verify that the advisory lock handle is the same persistent file visible from the
+    /// workspace handle, without trusting its contents as an ownership claim.
     pub(crate) fn verify_lock_binding(
         &self,
         guard: &ConfinedLockGuard<'_>,
     ) -> Result<(), SecurityError> {
         self.verify_confinement()?;
+        let observed = self
+            .storage_root
+            .read_file_bounded(&self.rel_lock_path, 256)?;
+        if observed.truncated {
+            return Err(SecurityError::PathViolation(format!(
+                "SQLite advisory lock file `{}` exceeds its bounded identity check",
+                self.rel_lock_path
+            )));
+        }
+        #[cfg(unix)]
+        {
+            let current_file = self.storage_root.open_file_readonly(&self.rel_lock_path)?;
+            if file_identity(&guard.lock_file)? != file_identity(&current_file)? {
+                return Err(SecurityError::PathViolation(format!(
+                    "SQLite advisory lock file `{}` was replaced after locking",
+                    self.rel_lock_path
+                )));
+            }
+        }
         if let Some(anchor) = &self.workspace_anchor {
-            let observed = anchor
+            let workspace_observed = anchor
                 .ws_confined
                 .read_file_bounded(&anchor.ws_rel_lock_path, 256)?;
-            if observed.truncated || observed.bytes != guard.lock_token {
+            if workspace_observed.truncated || workspace_observed.bytes != observed.bytes {
                 return Err(SecurityError::PathViolation(format!(
                     "SQLite directory handle diverged from workspace path `{}`",
                     anchor.ws_rel_lock_path
@@ -234,11 +251,10 @@ impl ConfinedStorage {
             }
             #[cfg(unix)]
             {
-                let storage_file = self.storage_root.open_file_readonly(&self.rel_lock_path)?;
                 let ws_file = anchor
                     .ws_confined
                     .open_file_readonly(&anchor.ws_rel_lock_path)?;
-                if file_identity(&storage_file)? != file_identity(&ws_file)? {
+                if file_identity(&guard.lock_file)? != file_identity(&ws_file)? {
                     return Err(SecurityError::PathViolation(format!(
                         "SQLite lockfile inode mismatch for `{}`",
                         anchor.ws_rel_lock_path
@@ -566,7 +582,7 @@ pub(super) fn open_confined_store_inner(
         }
     }
 
-    // Fresh or unmigrated store: acquire handle-pinned exclusive lockfile, verify cross-handle
+    // Fresh or unmigrated store: acquire the handle-confined OS advisory lock, verify cross-handle
     // binding, reload latest bytes (handling concurrent initializers), migrate schema, meter exact
     // serialized bytes, and publish atomically through `storage_root`.
     let total_written = AtomicU64::new(0);

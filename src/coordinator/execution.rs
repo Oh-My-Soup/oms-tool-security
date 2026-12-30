@@ -114,6 +114,17 @@ impl Drop for AbortOnDrop {
     }
 }
 
+struct ActiveRegistrationGuard {
+    operation_id: String,
+    active_ops: Arc<Mutex<BTreeMap<String, ActiveOperation>>>,
+}
+
+impl Drop for ActiveRegistrationGuard {
+    fn drop(&mut self) {
+        prune_active_op(&self.operation_id, &self.active_ops);
+    }
+}
+
 /// Bridge host `external_cancel` into the single operation `cancel_tx` channel so both
 /// `SecurityCoordinator::cancel` and host invocation cancellation/deadlines drive the exact same
 /// [`CancelSignal`] observed by the scan runner.
@@ -141,6 +152,10 @@ pub(crate) async fn execute_scan_operation(
     let op_id = snapshot.operation_id.clone();
     let active_ops = Arc::clone(&exec_ctx.active_ops);
     let terminal_errors = Arc::clone(&exec_ctx.terminal_errors);
+    let _registration_guard = ActiveRegistrationGuard {
+        operation_id: op_id.clone(),
+        active_ops: Arc::clone(&active_ops),
+    };
     let outcome =
         execute_scan_operation_inner(exec_ctx, snapshot, cancel_tx, op_cancel, external_cancel)
             .await;
@@ -150,7 +165,6 @@ pub(crate) async fn execute_scan_operation(
     if let Err(ref err) = outcome {
         record_terminal_error(&terminal_errors, &op_id, err);
     }
-    prune_active_op(&op_id, &active_ops);
     outcome
 }
 

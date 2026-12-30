@@ -1490,8 +1490,8 @@ fn finding_store_persists_atomically_via_confined_handle_without_sidecars_and_de
         "must not create ambient -journal sidecar"
     );
     assert!(
-        !lock_path.exists(),
-        "exclusive lockfile must be released after initialization"
+        lock_path.is_file(),
+        "persistent advisory lock file must remain while OS ownership is handle-confined"
     );
 
     #[cfg(unix)]
@@ -1553,7 +1553,7 @@ fn finding_store_persists_atomically_via_confined_handle_without_sidecars_and_de
             "atomic commits must preserve 0600 permissions"
         );
     }
-    assert!(!wal_path.exists() && !shm_path.exists() && !lock_path.exists());
+    assert!(!wal_path.exists() && !shm_path.exists() && lock_path.is_file());
 
     drop(store2);
     drop(store1);
@@ -3642,4 +3642,218 @@ async fn background_over_budget_failure_and_cancellation_propagate_after_task_ex
     assert_eq!(persisted_cancel_op.state, SecurityOperationState::Reviewing);
     let persisted_cancel_scan = cancel_disk.get_scan(&cancel_scan_id).unwrap().unwrap();
     assert_eq!(persisted_cancel_scan.status, SecurityScanStatus::Running);
+}
+
+#[test]
+fn incompatible_lineage_scopes_and_identities_fail_closed_while_differential_remains_available() {
+    let root = "/workspace/repository";
+    let mut before = build_sample_bundle("secscan_lineage_scope_before", root);
+    let mut after = build_sample_bundle("secscan_lineage_scope_after", root);
+    before.scan.target.include_paths = vec!["src".to_owned()];
+    after.scan.target.include_paths = vec!["tests".to_owned()];
+
+    assert!(matches!(
+        FindingComparison::compare_lineage(&before, &after),
+        Err(SecurityError::InvalidArgument(_))
+    ));
+    let differential = FindingComparison::compare_producers(&before, &after);
+    assert_eq!(differential.reference_scan_id, before.scan.id);
+
+    after.scan.target.include_paths = before.scan.target.include_paths.clone();
+    after.scan.project_key = "project_other_repository".to_owned();
+    assert!(matches!(
+        FindingComparison::compare_lineage(&before, &after),
+        Err(SecurityError::InvalidArgument(_))
+    ));
+}
+
+#[tokio::test]
+async fn final_configured_scan_limits_drive_the_default_runner() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src/a.rs"), "eval(user_input);\n").unwrap();
+    std::fs::write(ws.join("src/b.rs"), "eval(other_input);\n").unwrap();
+
+    let mut config = SecurityCoordinatorConfig::new(&ws);
+    config.scan_limits.max_files = 1;
+    let coordinator = SecurityCoordinator::new_lazy(config);
+    let plan = coordinator
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    let snapshot = coordinator
+        .start(
+            &SecurityStartRequest::foreground(plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.state, SecurityOperationState::Partial);
+    let scan = coordinator
+        .store()
+        .unwrap()
+        .get_scan(&snapshot.scan_id)
+        .unwrap()
+        .unwrap();
+    assert!(scan
+        .coverage
+        .deferred
+        .iter()
+        .any(|item| item.id == "file-limit-exceeded"));
+}
+
+#[tokio::test]
+async fn preflight_runs_off_runtime_and_observes_invocation_cancellation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    let payload = vec![b'a'; 8 * 1024];
+    for index in 0..512usize {
+        std::fs::write(ws.join(format!("src/file_{index:04}.rs")), &payload).unwrap();
+    }
+
+    let coordinator = Arc::new(SecurityCoordinator::new_lazy(
+        SecurityCoordinatorConfig::new(&ws),
+    ));
+    let (cancel_tx, cancel) = CancelSignal::channel();
+    let task_coordinator = Arc::clone(&coordinator);
+    let task = tokio::spawn(async move {
+        task_coordinator
+            .preflight_async(&SecurityPreflightRequest::default(), cancel)
+            .await
+    });
+    tokio::task::yield_now().await;
+    let _previous = cancel_tx.send_replace(true);
+    let error = task.await.unwrap().unwrap_err();
+    assert!(matches!(error, SecurityError::Cancelled(_)));
+}
+
+#[tokio::test]
+async fn custom_database_and_companion_paths_are_excluded_from_plans_and_scan_inventory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(ws.join("state")).unwrap();
+    std::fs::write(ws.join("src.rs"), "fn main() {}\n").unwrap();
+
+    let mut config = SecurityCoordinatorConfig::new(&ws);
+    config.db_path = Some(Path::new("state/custom.sqlite").to_path_buf());
+    let coordinator = SecurityCoordinator::new_lazy(config);
+    let plan = coordinator
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    for artifact in [
+        "state/custom.sqlite",
+        "state/custom.sqlite.lock",
+        "state/custom.sqlite-wal",
+        "state/custom.sqlite-shm",
+        "state/custom.sqlite-journal",
+    ] {
+        assert!(plan.target.exclude_paths.iter().any(|path| path == artifact));
+    }
+    let snapshot = coordinator
+        .start(
+            &SecurityStartRequest::foreground(plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.state, SecurityOperationState::Completed);
+}
+
+#[tokio::test]
+async fn aborted_foreground_start_removes_active_registration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("lib.rs"), "fn ok() {}\n").unwrap();
+
+    let started = Arc::new(Notify::new());
+    let mut config = SecurityCoordinatorConfig::new(&ws);
+    config.runner = Arc::new(CancelObservingRunner {
+        started: Arc::clone(&started),
+        runner_saw_cancel: Arc::new(AtomicBool::new(false)),
+    });
+    let coordinator = Arc::new(SecurityCoordinator::new_lazy(config));
+    let plan = coordinator
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    let task_coordinator = Arc::clone(&coordinator);
+    let task = tokio::spawn(async move {
+        task_coordinator
+            .start(
+                &SecurityStartRequest::foreground(plan.id),
+                CancelSignal::never(),
+            )
+            .await
+    });
+    started.notified().await;
+    assert_eq!(coordinator.active_operation_count(), 1);
+    task.abort();
+    let _join_error = task.await.unwrap_err();
+    assert_eq!(coordinator.active_operation_count(), 0);
+}
+
+#[tokio::test]
+async fn non_utf8_source_records_deferred_coverage_and_cannot_complete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("invalid.rs"), b"eval(user_input);\n\xff\xfe\n".as_slice()).unwrap();
+
+    let coordinator = SecurityCoordinator::new_lazy(SecurityCoordinatorConfig::new(&ws));
+    let plan = coordinator
+        .preflight(&SecurityPreflightRequest::default())
+        .unwrap();
+    let snapshot = coordinator
+        .start(
+            &SecurityStartRequest::foreground(plan.id),
+            CancelSignal::never(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snapshot.state, SecurityOperationState::Partial);
+    let scan = coordinator
+        .store()
+        .unwrap()
+        .get_scan(&snapshot.scan_id)
+        .unwrap()
+        .unwrap();
+    assert!(scan
+        .coverage
+        .deferred
+        .iter()
+        .any(|item| item.id == "unsupported-text-encoding"));
+}
+
+#[test]
+fn process_crash_lock_reacquisition_uses_os_ownership_not_pid_text() {
+    const CHILD_ENV: &str = "OMS_SECURITY_CRASH_LOCK_PATH";
+    if let Some(lock_path) = std::env::var_os(CHILD_ENV) {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .open(lock_path)
+            .unwrap();
+        file.lock().unwrap();
+        std::process::abort();
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("repo");
+    std::fs::create_dir_all(&ws).unwrap();
+    let store = FindingStore::open_in_workspace(&ws, None).unwrap();
+    let lock_path = format!("{}.lock", store.db_path().display());
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("process_crash_lock_reacquisition_uses_os_ownership_not_pid_text")
+        .env(CHILD_ENV, &lock_path)
+        .status()
+        .unwrap();
+    assert!(!status.success(), "child must terminate while owning the lock");
+
+    store
+        .put_bundle(&build_sample_bundle(
+            "secscan_after_lock_owner_crash",
+            &ws.to_string_lossy(),
+        ))
+        .unwrap();
 }

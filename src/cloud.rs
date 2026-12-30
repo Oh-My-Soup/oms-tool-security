@@ -267,6 +267,11 @@ pub struct CloudScanStats {
     pub updated_at: Option<String>,
 }
 
+struct CloudJsonResponse {
+    value: serde_json::Value,
+    body_len: usize,
+}
+
 /// DNS-pinned, brokered Codex Security cloud client (`R19`, `B5`).
 pub struct CloudSecurityClient {
     broker: Arc<dyn HttpCredentialBroker>,
@@ -327,17 +332,16 @@ impl CloudSecurityClient {
         let raw = self
             .send_json("GET", "scan_configurations", &query, None, epochs)
             .await?;
-        let obj = require_object(&raw, "scan_configurations response")?;
-        let items = match obj.get("items") {
-            Some(serde_json::Value::Array(arr)) => arr
-                .iter()
-                .map(normalize_configuration)
-                .collect::<Result<Vec<_>, _>>()?,
-            _ => Vec::new(),
-        };
-        let next_cursor = optional_non_empty_str(obj.get("next_cursor"));
-        let total_in_account = obj
-            .get("total_in_account")
+        let (items, next_cursor) =
+            decode_page_envelope(&raw.value, "scan_configurations response")?;
+        let items = items
+            .iter()
+            .map(normalize_configuration)
+            .collect::<Result<Vec<_>, _>>()?;
+        let total_in_account = raw
+            .value
+            .as_object()
+            .and_then(|obj| obj.get("total_in_account"))
             .and_then(serde_json::Value::as_u64);
         Ok(CloudScanConfigurationPage {
             items,
@@ -467,7 +471,7 @@ impl CloudSecurityClient {
         let raw = self
             .send_json("POST", "scan_configurations", &[], Some(&body), epochs)
             .await?;
-        normalize_configuration(&raw)
+        normalize_configuration(&raw.value)
     }
 
     /// Retrieve remote commit progress and severity statistics for `configuration_id`.
@@ -485,7 +489,7 @@ impl CloudSecurityClient {
         let encoded_id = encode_path_segment(trimmed)?;
         let path = format!("scan_configurations/{encoded_id}/stats");
         let raw = self.send_json("GET", &path, &[], None, epochs).await?;
-        let obj = require_object(&raw, "cloud scan stats")?;
+        let obj = require_object(&raw.value, "cloud scan stats")?;
         let source_configuration_id =
             optional_non_empty_str(obj.get("config_id")).filter(|val| val != trimmed);
 
@@ -688,6 +692,7 @@ impl CloudSecurityClient {
         let mut summaries = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen_cursors = BTreeSet::new();
+        let mut retained_detail_bytes = 0usize;
 
         for _page_idx in 0..max_pages {
             let mut query = vec![
@@ -701,18 +706,16 @@ impl CloudSecurityClient {
             let page = self
                 .send_json("GET", "scan-findings", &query, None, epochs)
                 .await?;
-            let obj = require_object(&page, "scan-findings page")?;
-            if let Some(serde_json::Value::Array(items)) = obj.get("items") {
-                for item in items {
-                    if summaries.len() >= max_findings {
-                        return Err(SecurityError::LimitExceeded(format!(
-                            "cloud findings count exceeds maximum {max_findings}"
-                        )));
-                    }
-                    summaries.push(item.clone());
+            let (items, next_cursor) = decode_page_envelope(&page.value, "scan-findings page")?;
+            for item in items {
+                if summaries.len() >= max_findings {
+                    return Err(SecurityError::LimitExceeded(format!(
+                        "cloud findings count exceeds maximum {max_findings}"
+                    )));
                 }
+                summaries.push(item.clone());
             }
-            let Some(next) = optional_non_empty_str(obj.get("next_cursor")) else {
+            let Some(next) = next_cursor else {
                 cursor = None;
                 break;
             };
@@ -753,8 +756,19 @@ impl CloudSecurityClient {
             let encoded_id = encode_path_segment(&finding_id)?;
             let path = format!("scan-findings/{encoded_id}");
             let detail = self.send_json("GET", &path, &[], None, epochs).await?;
-            match check_configuration_attribution(&detail, configuration) {
-                CloudAttribution::Matching => details.push(detail),
+            match check_configuration_attribution(&detail.value, configuration) {
+                CloudAttribution::Matching => {
+                    let max_detail_bytes = self
+                        .config
+                        .max_response_bytes
+                        .clamp(1, HARD_MAX_CLOUD_RESPONSE_BYTES);
+                    retained_detail_bytes = checked_detail_budget(
+                        retained_detail_bytes,
+                        detail.body_len,
+                        max_detail_bytes,
+                    )?;
+                    details.push(detail.value);
+                }
                 CloudAttribution::Missing => {
                     return Err(SecurityError::CloudApi {
                         status: None,
@@ -784,7 +798,7 @@ impl CloudSecurityClient {
         query: &[(&str, String)],
         json_body: Option<&serde_json::Value>,
         epochs: CloudFencingEpochs,
-    ) -> Result<serde_json::Value, SecurityError> {
+    ) -> Result<CloudJsonResponse, SecurityError> {
         let mut request_url = build_endpoint_url(&self.base_url, relative_path)?;
         if !query.is_empty() {
             let mut pairs = request_url.query_pairs_mut();
@@ -892,9 +906,14 @@ impl CloudSecurityClient {
             });
         }
 
-        serde_json::from_slice(&response.body).map_err(|err| SecurityError::CloudApi {
-            status: Some(response.status),
-            message: format!("invalid JSON payload from cloud control plane: {err}"),
+        let value =
+            serde_json::from_slice(&response.body).map_err(|err| SecurityError::CloudApi {
+                status: Some(response.status),
+                message: format!("invalid JSON payload from cloud control plane: {err}"),
+            })?;
+        Ok(CloudJsonResponse {
+            value,
+            body_len: response.body.len(),
         })
     }
 }
@@ -925,6 +944,56 @@ fn build_endpoint_url(base_url: &Url, relative_path: &str) -> Result<Url, Securi
     Url::parse(&joined).map_err(|err| {
         SecurityError::TransportSecurity(format!("invalid cloud endpoint URL: {err}"))
     })
+}
+
+fn decode_page_envelope<'value>(
+    value: &'value serde_json::Value,
+    context: &str,
+) -> Result<(&'value [serde_json::Value], Option<String>), SecurityError> {
+    let obj = require_object(value, context)?;
+    let items = obj
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| SecurityError::CloudApi {
+            status: None,
+            message: format!("{context} must contain an array `items` field"),
+        })?;
+    let next_cursor = match obj.get("next_cursor") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(cursor)) => {
+            let trimmed = cursor.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => {
+            return Err(SecurityError::CloudApi {
+                status: None,
+                message: format!(
+                    "{context} field `next_cursor` must be absent, null, or a string"
+                ),
+            });
+        }
+    };
+    Ok((items, next_cursor))
+}
+
+fn checked_detail_budget(
+    retained_bytes: usize,
+    response_bytes: usize,
+    maximum_bytes: usize,
+) -> Result<usize, SecurityError> {
+    let aggregate = retained_bytes
+        .checked_add(response_bytes)
+        .ok_or_else(|| {
+            SecurityError::LimitExceeded(
+                "aggregate cloud finding detail byte count overflowed".to_owned(),
+            )
+        })?;
+    if aggregate > maximum_bytes {
+        return Err(SecurityError::LimitExceeded(format!(
+            "aggregate cloud finding detail size {aggregate} bytes exceeds maximum {maximum_bytes} bytes"
+        )));
+    }
+    Ok(aggregate)
 }
 
 /// RFC 3986 unreserved path-segment encoding set (preserves ASCII alphanumerics and `-`, `_`, `~`,
@@ -964,5 +1033,38 @@ mod tests {
         assert!(encode_path_segment("a/b").is_err());
         assert!(encode_path_segment("a\\b").is_err());
         assert!(encode_path_segment("bad\0id").is_err());
+    }
+
+    #[test]
+    fn malformed_configuration_page_envelopes_fail_closed() {
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!({ "items": null }),
+            serde_json::json!({ "items": {}, "next_cursor": null }),
+            serde_json::json!({ "items": [], "next_cursor": 7 }),
+        ] {
+            assert!(decode_page_envelope(&malformed, "scan_configurations response").is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_finding_page_envelopes_fail_closed() {
+        for malformed in [
+            serde_json::json!({ "next_cursor": "next" }),
+            serde_json::json!({ "items": "not-an-array" }),
+            serde_json::json!({ "items": [], "next_cursor": false }),
+        ] {
+            assert!(decode_page_envelope(&malformed, "scan-findings page").is_err());
+        }
+    }
+
+    #[test]
+    fn aggregate_finding_detail_budget_is_enforced_before_retention() {
+        assert_eq!(checked_detail_budget(40, 60, 100).unwrap(), 100);
+        assert!(matches!(
+            checked_detail_budget(40, 61, 100),
+            Err(SecurityError::LimitExceeded(_))
+        ));
+        assert!(checked_detail_budget(usize::MAX, 1, usize::MAX).is_err());
     }
 }

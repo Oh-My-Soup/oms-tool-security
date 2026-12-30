@@ -313,6 +313,7 @@ impl FindingComparison {
                 after.scan.coverage.deferred.len()
             )));
         }
+        validate_lineage_identity_and_scope(before, after)?;
 
         let differential = Self::compare_producers(before, after);
         let before_by_id: BTreeMap<&str, &SecurityFinding> = before
@@ -398,6 +399,75 @@ impl FindingComparison {
             resolved,
         })
     }
+}
+
+fn validate_lineage_identity_and_scope(
+    before: &SecurityScanBundle,
+    after: &SecurityScanBundle,
+) -> Result<(), SecurityError> {
+    if before.scan.project_key != after.scan.project_key
+        || before.scan.target.repository_root != after.scan.target.repository_root
+    {
+        return Err(SecurityError::InvalidArgument(format!(
+            "lineage comparison requires matching repository/project identity; `{}` and `{}` are incompatible",
+            before.scan.id, after.scan.id
+        )));
+    }
+    if !scope_is_equal_or_superset(
+        &before.scan.target.include_paths,
+        &before.scan.target.exclude_paths,
+        &after.scan.target.include_paths,
+        &after.scan.target.exclude_paths,
+    ) {
+        return Err(SecurityError::InvalidArgument(format!(
+            "lineage comparison requires equal scope or a proven after-scan superset; `{}` does not cover `{}`",
+            after.scan.id, before.scan.id
+        )));
+    }
+    Ok(())
+}
+
+fn scope_is_equal_or_superset(
+    before_includes: &[String],
+    before_excludes: &[String],
+    after_includes: &[String],
+    after_excludes: &[String],
+) -> bool {
+    if before_includes == after_includes && before_excludes == after_excludes {
+        return true;
+    }
+
+    let includes_cover_before = after_includes.is_empty()
+        || (!before_includes.is_empty()
+            && before_includes.iter().all(|before_path| {
+                after_includes
+                    .iter()
+                    .any(|after_path| scope_path_contains(after_path, before_path))
+            }));
+    if !includes_cover_before {
+        return false;
+    }
+
+    after_excludes.iter().all(|after_excluded| {
+        let intersects_before = before_includes.is_empty()
+            || before_includes.iter().any(|before_included| {
+                scope_path_contains(before_included, after_excluded)
+                    || scope_path_contains(after_excluded, before_included)
+            });
+        !intersects_before
+            || before_excludes
+                .iter()
+                .any(|before_excluded| scope_path_contains(before_excluded, after_excluded))
+    })
+}
+
+fn scope_path_contains(prefix: &str, candidate: &str) -> bool {
+    prefix.is_empty()
+        || prefix == "."
+        || candidate == prefix
+        || candidate
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalized_path(raw: &str) -> String {

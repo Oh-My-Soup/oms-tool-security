@@ -445,6 +445,8 @@ struct ScanAccumulator {
     bytes_scanned: u64,
     oversized_file_count: usize,
     oversized_paths: Vec<String>,
+    undecodable_file_count: usize,
+    undecodable_paths: Vec<String>,
     findings_truncated: bool,
     finding_cap_path: Option<String>,
 }
@@ -458,6 +460,8 @@ impl ScanAccumulator {
             bytes_scanned: 0,
             oversized_file_count: 0,
             oversized_paths: Vec::new(),
+            undecodable_file_count: 0,
+            undecodable_paths: Vec::new(),
             findings_truncated: false,
             finding_cap_path: None,
         }
@@ -609,6 +613,16 @@ pub(crate) async fn run_confined_static_scan_async(
             paths: acc.oversized_paths,
         });
     }
+    if acc.undecodable_file_count > 0 {
+        deferred.push(SecurityCoverageDeferred {
+            id: "unsupported-text-encoding".to_owned(),
+            reason: format!(
+                "{} file(s) contained non-UTF-8 bytes; lossy analysis cannot prove complete coverage",
+                acc.undecodable_file_count
+            ),
+            paths: acc.undecodable_paths,
+        });
+    }
     if acc.findings_truncated {
         let mut paths = Vec::new();
         if let Some(cap_path) = acc.finding_cap_path {
@@ -661,17 +675,14 @@ fn scan_file_batch(
         }
 
         let text = match std::str::from_utf8(&bounded.bytes) {
-            Ok(valid) => valid,
-            Err(err) if bounded.truncated && err.error_len().is_none() => {
-                let Some(prefix) = bounded.bytes.get(..err.valid_up_to()) else {
-                    continue;
-                };
-                let Ok(valid_prefix) = std::str::from_utf8(prefix) else {
-                    continue;
-                };
-                valid_prefix
+            Ok(valid) => std::borrow::Cow::Borrowed(valid),
+            Err(_) => {
+                acc.undecodable_file_count = acc.undecodable_file_count.saturating_add(1);
+                if acc.undecodable_paths.len() < MAX_DEFERRED_PATHS {
+                    acc.undecodable_paths.push(rel_path.clone());
+                }
+                String::from_utf8_lossy(&bounded.bytes)
             }
-            Err(_) => continue,
         };
 
         for (line_idx, raw_line) in text.lines().enumerate() {
