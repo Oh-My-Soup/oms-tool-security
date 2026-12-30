@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 #[cfg(all(test, unix))]
 use super::sqlite_paths::OpenRaceStage;
 #[cfg(unix)]
-use super::sqlite_paths::{FileIdentity, file_identity};
+use super::sqlite_paths::FileIdentity;
 use super::{
     schema,
     sqlite_paths::{
@@ -95,10 +95,6 @@ pub(crate) struct ConfinedStorage {
 /// The operating system releases ownership automatically when this handle is dropped or the
 /// process exits. The file itself remains persistent and its contents never determine ownership.
 pub(crate) struct ConfinedLockGuard<'store> {
-    #[cfg_attr(
-        windows,
-        allow(dead_code, reason = "the file handle itself owns the Windows lock")
-    )]
     lock_file: File,
     _process_guard: MutexGuard<'store, ()>,
 }
@@ -214,55 +210,31 @@ impl ConfinedStorage {
         Ok(guard)
     }
 
-    /// Verify that the advisory lock handle is the same persistent file visible from the
-    /// workspace handle, without trusting its contents as an ownership claim.
+    /// Verify that the locked handle is still the same persistent file visible from both pinned
+    /// directory handles. Handle identities avoid byte reads that an exclusive Windows range lock
+    /// correctly denies through a second handle.
     pub(crate) fn verify_lock_binding(
         &self,
         guard: &ConfinedLockGuard<'_>,
     ) -> Result<(), SecurityError> {
         self.verify_confinement()?;
-        let observed = self
-            .storage_root
-            .read_file_bounded(&self.rel_lock_path, 256)?;
-        if observed.truncated {
+        let locked_identity = same_file::Handle::from_file(guard.lock_file.try_clone()?)?;
+        let current_file = self.storage_root.open_file_readonly(&self.rel_lock_path)?;
+        if locked_identity != same_file::Handle::from_file(current_file)? {
             return Err(SecurityError::PathViolation(format!(
-                "SQLite advisory lock file `{}` exceeds its bounded identity check",
+                "SQLite advisory lock file `{}` was replaced after locking",
                 self.rel_lock_path
             )));
         }
-        #[cfg(unix)]
-        {
-            let current_file = self.storage_root.open_file_readonly(&self.rel_lock_path)?;
-            if file_identity(&guard.lock_file)? != file_identity(&current_file)? {
-                return Err(SecurityError::PathViolation(format!(
-                    "SQLite advisory lock file `{}` was replaced after locking",
-                    self.rel_lock_path
-                )));
-            }
-        }
-        #[cfg(windows)]
-        let _ = guard;
         if let Some(anchor) = &self.workspace_anchor {
-            let workspace_observed = anchor
+            let ws_file = anchor
                 .ws_confined
-                .read_file_bounded(&anchor.ws_rel_lock_path, 256)?;
-            if workspace_observed.truncated || workspace_observed.bytes != observed.bytes {
+                .open_file_readonly(&anchor.ws_rel_lock_path)?;
+            if locked_identity != same_file::Handle::from_file(ws_file)? {
                 return Err(SecurityError::PathViolation(format!(
-                    "SQLite directory handle diverged from workspace path `{}`",
+                    "SQLite lockfile identity mismatch for `{}`",
                     anchor.ws_rel_lock_path
                 )));
-            }
-            #[cfg(unix)]
-            {
-                let ws_file = anchor
-                    .ws_confined
-                    .open_file_readonly(&anchor.ws_rel_lock_path)?;
-                if file_identity(&guard.lock_file)? != file_identity(&ws_file)? {
-                    return Err(SecurityError::PathViolation(format!(
-                        "SQLite lockfile inode mismatch for `{}`",
-                        anchor.ws_rel_lock_path
-                    )));
-                }
             }
         }
         Ok(())
